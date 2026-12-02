@@ -34,7 +34,7 @@ values derived from the current limit).
 | Station ↔ test layer | device certificate and handshake signing (to be added to the Imatra spec) |
 | Station ↔ EV | ISO 15118-2 AC, EIM, TLS 1.2; ISO 15118-20 AC, EIM, TLS 1.3 (preview) |
 
-Each release of this harness is pinned to an Imatra release.
+Each release of this harness is pinned to an Imatra release (now: v0.2.0-preview.1, with the ISO 15118-20 preview).
 
 ## Run profiles
 
