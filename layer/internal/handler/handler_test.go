@@ -182,15 +182,15 @@ limited:
 
 func TestRegistryMessages(t *testing.T) {
 	st := &store.State{Devices: map[string]*store.Device{
-		"a": {Status: "active", Deployment: "dep", BindingVer: 3, Type: "station", Rules: json.RawMessage(`{"topology":"integrated"}`)},
-		"b": {Status: "revoked", BindingVer: 4},
+		"dev-a": {Status: "active", Deployment: "dep", BindingVer: 3, Type: "station", Rules: json.RawMessage(`{"topology":"integrated"}`)},
+		"dev-b": {Status: "revoked", BindingVer: 4},
 	}, Deployments: map[string]*store.Deployment{"dep": {}}}
 	now := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
-	st.Queue("dep", "a", "bound", now)
-	st.Queue("dep", "b", "revoked", now)
+	st.Queue("dep", "dev-a", "bound", now)
+	st.Queue("dep", "dev-b", "revoked", now)
 	var m map[string]any
 	json.Unmarshal(st.Outbox[0].Payload, &m)
-	if m["state"] != "bound" || m["type"] != "station" || m["tz"] != "UTC" || st.Outbox[0].Topic != "registry/dev/a" {
+	if m["state"] != "bound" || m["type"] != "station" || m["tz"] != "UTC" || st.Outbox[0].Topic != "registry/dev/dev-a" {
 		t.Fatalf("bound: %v", m)
 	}
 	m = map[string]any{}
