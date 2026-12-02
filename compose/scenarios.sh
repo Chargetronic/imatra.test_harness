@@ -15,6 +15,9 @@
 #                                  registry by scripts/registry.sh (stops the rest)
 #   compose/scenarios.sh t6        an EV without TLS: ISO 15118-2 over TCP through
 #                                  Imatra, then the EV with TLS again
+#   compose/scenarios.sh t8        ISO 15118-20 AC: the EV with -20 over TLS 1.3
+#                                  (Dynamic, then Scheduled), loop answers from the
+#                                  cache; then the ISO 15118-2 EV again
 #   compose/scenarios.sh t7        negative security checks (Imatra
 #                                  docs/security-review.md): foreign and expired
 #                                  certificates, reserved and wildcard CNs, foreign
@@ -87,14 +90,15 @@ t2() {
     ".limit.command_id == $cid and .limit.limit_a == 10 and .limit.confirmed_at != null"
   log "confirmed via $(jq -r '.limit.confirmed_via' <<<"$LAST"), reaction $(jq -r '.limit.reaction_ms' <<<"$LAST") ms"
 
-  # 2. limits the server must refuse
-  for bad in '{"limit_a": 2, "duration_s": 60}' "{\"limit_a\": $(( ${max%.*} + 1 )), \"duration_s\": 60}" \
+  # 2. limits the server must refuse (Imatra ADR-006: a limit below 6 A is
+  # valid, 0 is a pause, a limit below the EV's minimum is raised to it)
+  for bad in '{"limit_a": -1, "duration_s": 60}' "{\"limit_a\": $(( ${max%.*} + 1 )), \"duration_s\": 60}" \
              '{"limit_a": 10, "duration_s": 0}'; do
     code=$(curl -sS -k -o /dev/null -w '%{http_code}' -X POST -H "X-API-Key: $KEY" \
       -H 'Content-Type: application/json' "$API/devices/$DEV/limit" -d "$bad")
     [ "$code" = 422 ] || fail "limit $bad: expected 422, got $code"
   done
-  log "ok: limits below 6 A, above the station limit, without duration refused (422)"
+  log "ok: negative limits, limits above the station limit, without duration refused (422)"
   code=$(curl -sS -k -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
     "$API/devices/$DEV/limit" -d '{"limit_a": 10, "duration_s": 60}')
   [ "$code" = 401 ] || fail "limit without a key: expected 401, got $code"
@@ -343,6 +347,34 @@ t6() {
   log "T6 passed"
 }
 
+# T8: ISO 15118-20 AC with Josev (limitations: ev/README.md). Needs Imatra
+# with ISO20_ENABLED=true (compose/up.sh sets it).
+t8() {
+  log "T8: ISO 15118-20 AC ($DEV)"
+  start_watch
+  local mode since
+  for mode in dynamic scheduled; do
+    EV_PROTO=iso20 EV_CONTROL_MODE=$mode $H up -d --no-deps ev >/dev/null 2>&1
+    sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    log "EV restarted with ISO 15118-20, control mode $mode"
+    wait_for "an ISO 15118-20 session ($mode), ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
+      "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
+    log "summary: $(jq -c '[.sessions[] | select(.mode == "iso15118-20")][0] | {mode, end_reason, energy_wh, duration_s}' <<<"$LAST")"
+    station_log_has "$since" "connected (TLSv1.3 TLS_AES_256_GCM_SHA384" \
+      || station_log_has "$since" "connected (TLSv1.3 TLS_CHACHA20_POLY1305_SHA256" \
+      || fail "no TLS 1.3 connection with a cipher suite of ISO 15118-20"
+    station_log_has "$since" " [1-9][0-9]* cache hits" || fail "no loop answers from the cache"
+    log "ok: TLS 1.3, loop answers from the cache ($mode)"
+  done
+  EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
+  local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-2"
+  wait_for "an ISO 15118-2 session again" "$API/sessions?device=$DEV&from=$up&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-2\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${up%Z}\")] | length > 0"
+  stop_watch
+  log "T8 passed"
+}
+
 # T7 sends messages outside the contracts on purpose (to topics it must not
 # reach), so it runs without the watcher; an observer on the services'
 # listener sees everything that gets through and nothing else.
@@ -476,5 +508,6 @@ case "${1:-}" in
   t2) t2 ;;
   t3) t3 ;;
   t7) t7 ;;
+  t8) t8 ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

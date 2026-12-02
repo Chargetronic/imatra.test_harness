@@ -21,6 +21,12 @@
       "type": "object",
       "required": ["chain"],
       "properties": { "chain": { "type": "string", "description": "PEM SECC certificate under the test V2G root, shown to the EV; its key stays in the test layer" } }
+    },
+    "secc20": {
+      "type": "object",
+      "required": ["chain"],
+      "description": "ISO 15118-20 (TLS 1.3): P-521 SECC certificate under the test V2G root of ISO 15118-20; absent from layers initialised before it",
+      "properties": { "chain": { "type": "string" } }
     }
   }
 }

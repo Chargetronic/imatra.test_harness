@@ -187,3 +187,70 @@ def test_retain_and_qos_follow_the_contract():
     for t, _p, q, r in sent:
         if t.endswith(("/status", "/cp")):
             assert q == 1 and r is True, t
+
+
+def test_iso20_cache_one_algorithm():
+    """ISO 15118-20 (ADR-005): the loop request changes every time; the pair
+    compares its payload type and first req_bits bits, writes a rising time
+    stamp into each answer and reports the last one in v2g/up."""
+    from station.cache import TS_MIN, read_ts
+
+    async def go():
+        st, sent, clock = make()
+        st.loop = asyncio.get_running_loop()
+        st.plug_in()
+        st.ev_open("TLSv1.3 TLS_AES_256_GCM_SHA384")
+        req = bytes(range(16))
+        res = bytes(24)
+        term = [bytes(24), bytes(20), bytes(20)]
+        cl = pair(1, req=req, res=res, ttl=60, term=term)
+        cl.update({"kind": "prefix", "pt": 0x8003, "req_bits": 92, "res_ts_bit": 92, "ts": TS_MIN + 10,
+                   "term_pt": [0x8003, 0x8002, 0x8002], "term_ts_bit": [92, 92, 92]})
+        t = asyncio.create_task(st.ev_request_pt(0x8003, req, 24))
+        await asyncio.sleep(0)
+        m = {"v": 1, "conn": st.conn.id, "seq": 1, "pt": 0x8003, "exi": b64(res), "cl": cl,
+             "t_srv_rx": 1, "t_srv_tx": 2}
+        st.on_message("v2g/down", json.dumps(m).encode())
+        assert await t == (res, False, 0x8003)
+        # the tail differs (time stamp, the EV's values): still a hit, from the cache
+        other = req[:11] + bytes([req[11] & 0xF0 | 0x0F]) + b"\xff\xff\xff\xff"
+        answers = [await st.ev_request_pt(0x8003, other, 24) for _ in range(3)]
+        assert all(a[1:] == (False, 0x8003) and len(a[0]) == len(res) for a in answers)
+        stamps = [read_ts(a[0], 92) for a in answers]
+        assert stamps == sorted(set(stamps)) and stamps[0] > TS_MIN + 10
+        assert answers[0][0][:11] == res[:11]  # only the time stamp field (bits 92..155) changes
+        # a different message type (first bits) or payload type is a miss
+        n = len(of(sent, "v2g/up"))
+        t = asyncio.create_task(st.ev_request_pt(0x8002, req, 24))
+        await asyncio.sleep(0)
+        assert len(of(sent, "v2g/up")) == n + 1 and of(sent, "v2g/up")[-1]["pt"] == 0x8002
+        assert of(sent, "v2g/up")[-1]["last_ts"] == stamps[-1]
+        t.cancel()
+        # silent past the TTL: the termination answers, each with its payload type and a rising stamp
+        clock.t += 61
+        out = [await st.ev_request_pt(0x8003, other, 24) for _ in range(3)]
+        assert [o[2] for o in out] == [0x8003, 0x8002, 0x8002]
+        tstamps = [read_ts(o[0], 92) for o in out]
+        assert tstamps == sorted(set(tstamps)) and tstamps[0] > stamps[-1]
+        check(sent)
+    asyncio.run(go())
+
+
+def test_iso2_pair_with_req_bits_is_the_same_as_byte_compare():
+    """ISO 15118-2 pairs from the -20 engine carry pt, req_bits (the whole
+    request) and no time stamp: the answer goes out unchanged."""
+    async def go():
+        st, sent, _ = make()
+        st.loop = asyncio.get_running_loop()
+        st.plug_in()
+        st.ev_open("")
+        t = asyncio.create_task(st.ev_request(b"\x80loop", 13))
+        await asyncio.sleep(0)
+        cl = pair(1)
+        cl.update({"pt": 0x8001, "req_bits": len(b"\x80loop") * 8, "term_pt": []})
+        down(st, 1, b"\x80loopres", cl=cl)
+        await t
+        assert await st.ev_request(b"\x80loop", 13) == (b"\x80loopres", False)
+        assert (await st.ev_request(b"\x80loo!", 13, timeout=0.01)) == (None, True)
+        check(sent)
+    asyncio.run(go())

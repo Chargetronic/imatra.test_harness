@@ -20,6 +20,9 @@ const (
 	CertsPerDay   = 8
 	SignsPerMin   = 20
 	SignAlgorithm = "ecdsa-p256-sha256"
+	// SignAlgorithm20: ISO 15118-20, TLS 1.3 CertificateVerify with the P-521
+	// SECC key (ecdsa_secp521r1_sha512); the digest is SHA-512, 64 bytes.
+	SignAlgorithm20 = "ecdsa-p521-sha512"
 )
 
 // --- certificate for the deployment
@@ -139,6 +142,7 @@ type SignResponse struct {
 // Sign signs with the test SECC key only (TK-5).
 type Sign struct {
 	Key    *ecdsa.PrivateKey // nil: "no key"
+	Key20  *ecdsa.PrivateKey // the ISO 15118-20 SECC key (P-521); nil: alg unsupported
 	Status func(device string) (string, error)
 	Now    func() time.Time
 	mu     sync.Mutex
@@ -187,14 +191,19 @@ func (s *Sign) Handle(device string, payload []byte) (SignResponse, bool) {
 	if !s.allow(device, s.Now()) {
 		return refuse("rate limit")
 	}
-	if q.Alg != SignAlgorithm {
+	key, size := s.Key, 32
+	switch {
+	case q.Alg == SignAlgorithm:
+	case q.Alg == SignAlgorithm20 && s.Key20 != nil:
+		key, size = s.Key20, 64
+	default:
 		return refuse("unsupported alg")
 	}
 	digest, err := base64.StdEncoding.DecodeString(q.Digest)
-	if err != nil || len(digest) != 32 {
+	if err != nil || len(digest) != size {
 		return refuse("bad digest")
 	}
-	sig, err := ecdsa.SignASN1(rand.Reader, s.Key, digest)
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest)
 	if err != nil {
 		return refuse("sign failed")
 	}

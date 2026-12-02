@@ -44,6 +44,13 @@ if [ ! -f "$IMATRA_DIR/.env" ]; then
       "$IMATRA_DIR/.env.example" > "$IMATRA_DIR/.env"
   echo "Imatra settings written to $IMATRA_DIR/.env"
 fi
+# ISO 15118-20: offered only to EVs on TLS 1.3 (ISO 15118-2 EVs are not
+# affected); ISO20_ENABLED=false turns it off
+if grep -q '^ISO20_ENABLED=' "$IMATRA_DIR/.env"; then
+  sed -i "s|^ISO20_ENABLED=.*|ISO20_ENABLED=${ISO20_ENABLED:-true}|" "$IMATRA_DIR/.env"
+else
+  echo "ISO20_ENABLED=${ISO20_ENABLED:-true}" >> "$IMATRA_DIR/.env"
+fi
 $I build -q
 $I run --rm -T -v "$tmp:/in:ro" pki-init import
 rm -rf "$tmp"

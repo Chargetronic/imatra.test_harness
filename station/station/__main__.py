@@ -61,12 +61,13 @@ async def run(a):
     if a.bootstrap:
         boot = json.load(open(a.bootstrap))
         device_id, key_pem, secc = boot["device_id"], boot["key"], boot["secc"]["chain"]
+        secc20 = (boot.get("secc20") or {}).get("chain")  # ISO 15118-20, TLS 1.3 (P-521)
         layer = LayerLink(device_id, boot["layer"]["address"], boot["layer"]["ca"], boot["cert"], key_pem)
         cred = await loop.run_in_executor(None, get_cred, layer, key_pem, device_id, 0)
         address, ca, cert = cred["address"], cred["ca"], cred["cert"]
         log.info("certificate for deployment %s until %s", cred["cloud_id"], cred["not_after"])
     else:
-        device_id, key_pem, secc = a.device_id, open(a.key).read(), None
+        device_id, key_pem, secc, secc20 = a.device_id, open(a.key).read(), None, None
         address, ca, cert, cred = a.address, open(a.ca).read(), open(a.cert).read(), None
 
     cloud: dict = {}
@@ -99,10 +100,14 @@ async def run(a):
         call(st.ev_closed, reason)
         state["closed_at"] = time.monotonic()
 
-    def tls():
-        return (secc, layer.sign) if layer and secc else None
+    def tls(tls13: bool):
+        if not layer:
+            return None
+        if tls13:  # ISO 15118-20: P-521 SECC certificate, SHA-512 signature
+            return (secc20, layer.sign) if secc20 else None
+        return (secc, layer.sign) if secc else None
 
-    threading.Thread(target=serve_v2g, args=(a.port, on_open, lambda exi, n: call(st.ev_request, exi, n),
+    threading.Thread(target=serve_v2g, args=(a.port, on_open, lambda pt, exi, n: call(st.ev_request_pt, pt, exi, n),
                                               on_closed, tls if layer else None, stop), daemon=True).start()
     threading.Thread(target=serve_sdp, args=(a.iface, a.port, lambda: bool(layer and layer.available()), stop),
                      daemon=True).start()

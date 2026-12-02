@@ -12,12 +12,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from . import VERSION
+from .cache import next_ts, prefix_match, write_ts
+
+log = logging.getLogger("station.core")
 
 V = 1
 PT_EXI = 0x8001
@@ -43,6 +47,19 @@ class Pair:
     ttl_s: int
     command_id: int
     until: float  # monotonic deadline
+    # one algorithm for ISO 15118-2 and -20 (ADR-005): payload type, the
+    # leading bits compared (None: all), time stamp offsets (None: none)
+    pt: int = PT_EXI
+    req_bits: int | None = None
+    res_ts: int | None = None
+    term_pt: list[int] = field(default_factory=list)
+    term_ts: list[int] = field(default_factory=list)
+    ts: int = 0
+
+    def term_answer(self, i: int) -> tuple[bytes, int, int | None]:
+        pt = self.term_pt[i] if i < len(self.term_pt) else PT_EXI
+        at = self.term_ts[i] if i < len(self.term_ts) else None
+        return self.term[i], pt, at
 
 
 @dataclass
@@ -51,8 +68,10 @@ class Conn:
     tls: str
     seq: int = 0
     pending: dict[int, asyncio.Future] = field(default_factory=dict)
-    term_left: list[bytes] | None = None  # local termination running
+    term_left: list[int] | None = None  # local termination running: indexes into the pair's term
     last_sample: float = 0.0
+    last_ts: int = 0  # the last time stamp written into a cached answer (ISO 15118-20)
+    hits: int = 0  # loop answers from the cache
 
 
 Publish = Callable[[str, dict, int, bool], None]  # suffix, payload, qos, retain
@@ -199,7 +218,12 @@ class Station:
         try:
             p = Pair(ver=int(cl["ver"]), req=base64.b64decode(cl["req"]), res=base64.b64decode(cl["res"]),
                      term=[base64.b64decode(x) for x in cl.get("term") or []], ttl_s=int(cl["ttl_s"]),
-                     command_id=int(cl.get("command_id") or 0), until=self.clock() + int(cl["ttl_s"]))
+                     command_id=int(cl.get("command_id") or 0), until=self.clock() + int(cl["ttl_s"]),
+                     pt=int(cl.get("pt") or PT_EXI),
+                     req_bits=int(cl["req_bits"]) if cl.get("req_bits") else None,
+                     res_ts=int(cl["res_ts_bit"]) if cl.get("res_ts_bit") is not None else None,
+                     term_pt=[int(x) for x in cl.get("term_pt") or []],
+                     term_ts=[int(x) for x in cl.get("term_ts_bit") or []], ts=int(cl.get("ts") or 0))
         except (KeyError, ValueError, TypeError):
             return
         c = self.conn
@@ -290,6 +314,7 @@ class Station:
             return
         t = now_us()
         self._send("v2g/up", {"v": V, "conn": c.id, "event": "closed", "reason": reason, "t_ev_rx": t, "t_up_tx": t}, 0)
+        log.info("V2G connection %s closed (%s): %d requests, %d cache hits", c.id, reason, c.seq, c.hits)
         for f in c.pending.values():
             if not f.done():
                 f.cancel()
@@ -299,11 +324,33 @@ class Station:
             self.ev = "B"
             self._cp()
 
+    def _stamp(self, c: Conn, p: Pair, data: bytes, at: int | None) -> bytes:
+        """The cached answer as sent: with a rising time stamp when it has a field for one."""
+        if at is None:
+            return data
+        c.last_ts = next_ts(now_us(), p.ts, c.last_ts)
+        return write_ts(data, at, c.last_ts)
+
+    def _up(self, c: Conn, body: dict):
+        if c.last_ts:
+            body["last_ts"] = c.last_ts
+        self._send("v2g/up", body, 0)
+
     async def ev_request(self, exi: bytes, wire_bytes: int, timeout: float = 5.0) -> tuple[bytes | None, bool]:
-        """One EV request; returns (response EXI or None, close the connection)."""
+        """One EV request (ISO 15118-2, 0x8001); returns (response EXI or None, close the connection)."""
+        res, close, _pt = await self._request(exi, wire_bytes, timeout, PT_EXI)
+        return res, close
+
+    async def ev_request_pt(self, pt: int, exi: bytes, wire_bytes: int,
+                            timeout: float = 5.0) -> tuple[bytes | None, bool, int]:
+        """One EV request of any payload type (ISO 15118-20: 0x8002, 0x8003, 0x8101);
+        returns (response EXI or None, close the connection, the response's payload type)."""
+        return await self._request(exi, wire_bytes, timeout, pt)
+
+    async def _request(self, exi: bytes, wire_bytes: int, timeout: float, pt: int) -> tuple[bytes | None, bool, int]:
         c = self.conn
         if c is None:
-            return None, True
+            return None, True, PT_EXI
         c.seq += 1
         seq, t_rx = c.seq, now_us()
         now = self.clock()
@@ -311,34 +358,38 @@ class Station:
         if c.term_left is not None or (p and now > p.until and p.term):
             # the server was silent past the TTL: local termination scenario
             if c.term_left is None:
-                c.term_left = list(p.term)
+                c.term_left = list(range(len(p.term)))
             if not c.term_left:
-                return None, True
-            res = c.term_left.pop(0)
+                return None, True, PT_EXI
+            data, res_pt, at = p.term_answer(c.term_left.pop(0))
+            res = self._stamp(c, p, data, at)
             self._trace(c, seq, t_rx, len(exi), len(res), term=True)
-            return res, False
-        if p and self.config["cache_enabled"] and exi == p.req and now <= p.until:
+            return res, False, res_pt
+        if p and self.config["cache_enabled"] and pt == p.pt and prefix_match(p.req, exi, p.req_bits) \
+                and now <= p.until:
             self.loop_seen = now
+            c.hits += 1
+            res = self._stamp(c, p, p.res, p.res_ts)
             sample = self.config["loop_sample_s"]
             if sample == 0 or now - c.last_sample >= sample:
                 c.last_sample = now
-                self._send("v2g/up", {"v": V, "conn": c.id, "seq": seq, "pt": PT_EXI, "exi": b64(exi),
-                                      "wire_bytes": wire_bytes, "sampled": True, "t_ev_rx": t_rx, "t_up_tx": now_us()}, 0)
-            self._trace(c, seq, t_rx, len(exi), len(p.res), from_cache=True)
-            return p.res, False
+                self._up(c, {"v": V, "conn": c.id, "seq": seq, "pt": pt, "exi": b64(exi),
+                             "wire_bytes": wire_bytes, "sampled": True, "t_ev_rx": t_rx, "t_up_tx": now_us()})
+            self._trace(c, seq, t_rx, len(exi), len(res), from_cache=True)
+            return res, False, p.pt
         fut = (self.loop or asyncio.get_running_loop()).create_future()
         c.pending[seq] = fut
-        self._send("v2g/up", {"v": V, "conn": c.id, "seq": seq, "pt": PT_EXI, "exi": b64(exi),
-                              "wire_bytes": wire_bytes, "t_ev_rx": t_rx, "t_up_tx": now_us()}, 0)
+        self._up(c, {"v": V, "conn": c.id, "seq": seq, "pt": pt, "exi": b64(exi),
+                     "wire_bytes": wire_bytes, "t_ev_rx": t_rx, "t_up_tx": now_us()})
         try:
             d = await asyncio.wait_for(fut, timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             c.pending.pop(seq, None)
-            return None, True
+            return None, True, PT_EXI
         res = base64.b64decode(d["exi"]) if d.get("exi") else None
         if res is not None:
             self._trace(c, seq, t_rx, len(exi), len(res), t_down_rx=d["_rx"])
-        return res, bool(d.get("close"))
+        return res, bool(d.get("close")), int(d.get("pt") or PT_EXI)
 
     def _trace(self, c: Conn, seq: int, t_rx: int, req_bytes: int, res_bytes: int, t_down_rx: int | None = None,
                from_cache: bool = False, term: bool = False):

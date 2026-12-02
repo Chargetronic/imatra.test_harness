@@ -141,10 +141,14 @@ func usage() {
 // --- trust roots
 
 func ensureRoot(name, cn string) (*pki.Authority, error) {
+	return ensureRootWith(name, cn, pki.NewRoot)
+}
+
+func ensureRootWith(name, cn string, newRoot func(string) (*pki.Authority, error)) (*pki.Authority, error) {
 	if pki.Exists(pkiDir, name) {
 		return pki.LoadAuthority(pkiDir, name)
 	}
-	a, err := pki.NewRoot(cn)
+	a, err := newRoot(cn)
 	if err != nil {
 		return nil, err
 	}
@@ -204,6 +208,21 @@ func initPKI() error {
 			return err
 		}
 	}
+	// ISO 15118-20 (TLS 1.3 to the EV): its own test V2G root and SECC key, P-521
+	v2g20, err := ensureRootWith("v2g20-root", "Test V2G root ISO 15118-20 (not for real EVs)", pki.NewRoot521)
+	if err != nil {
+		return err
+	}
+	if !pki.Exists(pkiDir, "secc20") {
+		k, _ := pki.NewKey521()
+		c, _, err := v2g20.Issue("SECC test ISO 15118-20", "", &k.PublicKey, 2*365*24*time.Hour, pki.Leaf)
+		if err != nil {
+			return err
+		}
+		if err := pki.Save(pkiDir, "secc20", c, k); err != nil {
+			return err
+		}
+	}
 	root, err := ensureRoot(filepath.Join("deployments", deployment, "ca"), "Test deployment "+deployment)
 	if err != nil {
 		return err
@@ -247,6 +266,11 @@ type Bootstrap struct {
 	SECC struct {
 		Chain string `json:"chain"` // the SECC certificate the station shows the EV
 	} `json:"secc"`
+	// SECC20: the P-521 SECC certificate for TLS 1.3 (ISO 15118-20); absent
+	// when the layer was initialised before it existed.
+	SECC20 *struct {
+		Chain string `json:"chain"`
+	} `json:"secc20,omitempty"`
 }
 
 func validID(id string) bool {
@@ -290,6 +314,11 @@ func provision(id string) error {
 	b := Bootstrap{V: 1, DeviceID: id, Cert: string(cert), Key: string(pki.KeyPEM(k))}
 	b.Layer.Address, b.Layer.CA = layerAddr, string(ca.PEM)
 	b.SECC.Chain = string(secc)
+	if s20, err := os.ReadFile(filepath.Join(pkiDir, "secc20.crt")); err == nil {
+		b.SECC20 = &struct {
+			Chain string `json:"chain"`
+		}{string(s20)}
+	}
 	out, _ := json.MarshalIndent(b, "", "  ")
 	fmt.Println(string(out))
 	log.Printf("device %s provisioned (test certificate, software key); bind it: layer bind %s", id, id)
@@ -464,7 +493,11 @@ func serve() error {
 		}
 		return r, err
 	}}
-	sign := &handler.Sign{Key: secc.Key, Now: time.Now, Status: func(dev string) (string, error) {
+	secc20, err := pki.LoadAuthority(pkiDir, "secc20")
+	if err != nil {
+		return err
+	}
+	sign := &handler.Sign{Key: secc.Key, Key20: secc20.Key, Now: time.Now, Status: func(dev string) (string, error) {
 		var status string
 		err := st.View(func(s *store.State) error {
 			if d := s.Devices[dev]; d != nil {

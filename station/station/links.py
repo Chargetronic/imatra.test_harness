@@ -95,7 +95,10 @@ class LayerLink:
         return self.request("cred", {"csr": csr_pem, "binding_ver": binding_ver}, 15.0)
 
     def sign(self, digest: bytes) -> bytes:
-        r = self.request("sign", {"alg": "ecdsa-p256-sha256", "digest": base64.b64encode(digest).decode()}, SIGN_TIMEOUT_S)
+        # the digest tells the handshake: SHA-256 for TLS 1.2 (P-256 SECC key),
+        # SHA-512 for TLS 1.3 to an ISO 15118-20 EV (P-521 SECC key)
+        alg = "ecdsa-p521-sha512" if len(digest) == 64 else "ecdsa-p256-sha256"
+        r = self.request("sign", {"alg": alg, "digest": base64.b64encode(digest).decode()}, SIGN_TIMEOUT_S)
         if not r:
             raise TimeoutError("no answer from the layer's signer within 3 s")
         if r.get("error"):

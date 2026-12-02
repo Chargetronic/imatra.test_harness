@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -100,7 +101,8 @@ func TestEveryOutcome(t *testing.T) {
 	}
 
 	k, _ := pki.NewKey()
-	sign := &Sign{Key: k, Now: time.Now, Status: func(d string) (string, error) {
+	k20, _ := pki.NewKey521()
+	sign := &Sign{Key: k, Key20: k20, Now: time.Now, Status: func(d string) (string, error) {
 		switch d {
 		case "dev-ok":
 			return "active", nil
@@ -117,6 +119,7 @@ func TestEveryOutcome(t *testing.T) {
 		{"dev-ok", SignAlgorithm, dig, ""}, {"dev-x", SignAlgorithm, dig, "unknown device"},
 		{"dev-rev", SignAlgorithm, dig, "revoked"}, {"dev-db", SignAlgorithm, dig, "registry unavailable"},
 		{"dev-ok", "rsa", dig, "unsupported alg"}, {"dev-ok", SignAlgorithm, "AAAA", "bad digest"},
+		{"dev-ok", SignAlgorithm20, dig, "bad digest"}, // ISO 15118-20: SHA-512, 64 bytes
 	} {
 		q := SignRequest{V: 1, ID: string(rune('a' + i)), Alg: c.alg, Digest: c.dig}
 		b, _ := json.Marshal(q)
@@ -144,6 +147,20 @@ func TestEveryOutcome(t *testing.T) {
 	}
 	t.Error("no rate limit")
 limited:
+	// ISO 15118-20: P-521 key, SHA-512 digest (TLS 1.3 CertificateVerify)
+	{
+		d512 := sha512.Sum512([]byte("TLS 1.3, server CertificateVerify"))
+		q := SignRequest{V: 1, ID: "p521", Alg: SignAlgorithm20, Digest: base64.StdEncoding.EncodeToString(d512[:])}
+		b, _ := json.Marshal(q)
+		s20 := &Sign{Key: k, Key20: k20, Now: time.Now, Status: sign.Status}
+		r, _ := s20.Handle("dev-ok", b)
+		sig, _ := base64.StdEncoding.DecodeString(r.Sig)
+		if r.Error != "" || !ecdsa.VerifyASN1(&k20.PublicKey, d512[:], sig) {
+			t.Fatalf("P-521 signature: %+v", r)
+		}
+		add("dev-ok", "sign/req", q)
+		add("dev-ok", "sign/res", r)
+	}
 	if r, _ := (&Sign{Status: sign.Status, Now: time.Now}).Handle("dev-ok", []byte(`{"v":1,"id":"n","alg":"ecdsa-p256-sha256","digest":"`+dig+`"}`)); r.Error != "no key" {
 		t.Errorf("no key: %q", r.Error)
 	} else {
@@ -165,15 +182,15 @@ limited:
 
 func TestRegistryMessages(t *testing.T) {
 	st := &store.State{Devices: map[string]*store.Device{
-		"a": {Status: "active", Deployment: "dep", BindingVer: 3, Type: "station", Rules: json.RawMessage(`{"topology":"integrated"}`)},
-		"b": {Status: "revoked", BindingVer: 4},
+		"dev-a": {Status: "active", Deployment: "dep", BindingVer: 3, Type: "station", Rules: json.RawMessage(`{"topology":"integrated"}`)},
+		"dev-b": {Status: "revoked", BindingVer: 4},
 	}, Deployments: map[string]*store.Deployment{"dep": {}}}
 	now := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
-	st.Queue("dep", "a", "bound", now)
-	st.Queue("dep", "b", "revoked", now)
+	st.Queue("dep", "dev-a", "bound", now)
+	st.Queue("dep", "dev-b", "revoked", now)
 	var m map[string]any
 	json.Unmarshal(st.Outbox[0].Payload, &m)
-	if m["state"] != "bound" || m["type"] != "station" || m["tz"] != "UTC" || st.Outbox[0].Topic != "registry/dev/a" {
+	if m["state"] != "bound" || m["type"] != "station" || m["tz"] != "UTC" || st.Outbox[0].Topic != "registry/dev/dev-a" {
 		t.Fatalf("bound: %v", m)
 	}
 	m = map[string]any{}

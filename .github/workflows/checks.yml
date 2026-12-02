@@ -110,6 +110,9 @@ jobs:
       - name: "Scenario T6: an EV without TLS"
         if: env.HAS_TOKEN == 'true'
         run: IMATRA_DIR=$GITHUB_WORKSPACE/imatra compose/scenarios.sh t6
+      - name: "Scenario T8: ISO 15118-20 AC (Josev, TLS 1.3, Dynamic and Scheduled)"
+        if: env.HAS_TOKEN == 'true'
+        run: IMATRA_DIR=$GITHUB_WORKSPACE/imatra compose/scenarios.sh t8
       - name: "Scenario T7: negative security checks (before T4: T4 revokes the device)"
         if: env.HAS_TOKEN == 'true'
         run: IMATRA_DIR=$GITHUB_WORKSPACE/imatra compose/scenarios.sh t7
