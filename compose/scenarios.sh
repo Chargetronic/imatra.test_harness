@@ -90,14 +90,15 @@ t2() {
     ".limit.command_id == $cid and .limit.limit_a == 10 and .limit.confirmed_at != null"
   log "confirmed via $(jq -r '.limit.confirmed_via' <<<"$LAST"), reaction $(jq -r '.limit.reaction_ms' <<<"$LAST") ms"
 
-  # 2. limits the server must refuse
-  for bad in '{"limit_a": 2, "duration_s": 60}' "{\"limit_a\": $(( ${max%.*} + 1 )), \"duration_s\": 60}" \
+  # 2. limits the server must refuse (Imatra ADR-006: a limit below 6 A is
+  # valid, 0 is a pause, a limit below the EV's minimum is raised to it)
+  for bad in '{"limit_a": -1, "duration_s": 60}' "{\"limit_a\": $(( ${max%.*} + 1 )), \"duration_s\": 60}" \
              '{"limit_a": 10, "duration_s": 0}'; do
     code=$(curl -sS -k -o /dev/null -w '%{http_code}' -X POST -H "X-API-Key: $KEY" \
       -H 'Content-Type: application/json' "$API/devices/$DEV/limit" -d "$bad")
     [ "$code" = 422 ] || fail "limit $bad: expected 422, got $code"
   done
-  log "ok: limits below 6 A, above the station limit, without duration refused (422)"
+  log "ok: negative limits, limits above the station limit, without duration refused (422)"
   code=$(curl -sS -k -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
     "$API/devices/$DEV/limit" -d '{"limit_a": 10, "duration_s": 60}')
   [ "$code" = 401 ] || fail "limit without a key: expected 401, got $code"
