@@ -9,8 +9,8 @@ It provides the three counterparts an Imatra deployment talks to:
 | Component | Directory | What it is |
 |---|---|---|
 | Test service layer | [`layer/`](layer/) | Issues device certificates for your Imatra deployment, publishes the device registry to it, and signs the TLS handshake of the test station. Minimal: only what Imatra and the station need. |
-| Test charging station | [`station/`](station/) | A charging station with the Chargetronic module built in (`type station`, `topology: integrated`). Speaks the full Imatra device protocol on one side and ISO 15118-2 to the test EV on the other, over a virtual link. |
-| Test EV | [`ev/`](ev/) | An ISO 15118-2 AC EV simulator (Josev) configured with the test V2G root. |
+| Test charging station | [`station/`](station/) | A charging station with the Chargetronic module built in (`type station`, `topology: integrated`). Speaks the full Imatra device protocol on one side and ISO 15118-2 or ISO 15118-20 AC to the test EV on the other, over a virtual link. |
+| Test EV | [`ev/`](ev/) | An AC EV simulator (Josev 0.31.2): ISO 15118-2, or ISO 15118-20 with `EV_PROTO=iso20` ([limitations](ev/README.md#iso-15118-20-limitations)). |
 
 [`compose/`](compose/) starts the whole environment with your Imatra
 deployment; [`conformance/`](conformance/) checks that every exchange follows
@@ -32,7 +32,7 @@ values derived from the current limit).
 | Station ↔ Imatra | `spec/asyncapi-device.yaml` in Imatra |
 | Test layer → Imatra | `spec/asyncapi-registry.yaml` in Imatra |
 | Station ↔ test layer | device certificate and handshake signing (to be added to the Imatra spec) |
-| Station ↔ EV | ISO 15118-2 AC, EIM, TLS 1.2 |
+| Station ↔ EV | ISO 15118-2 AC, EIM, TLS 1.2; ISO 15118-20 AC, EIM, TLS 1.3 (preview) |
 
 Each release of this harness is pinned to an Imatra release.
 

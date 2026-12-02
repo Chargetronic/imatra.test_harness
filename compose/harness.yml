@@ -60,6 +60,8 @@ services:
     depends_on: [station]
     environment:
       EV_TLS: ${EV_TLS:-1}
+      EV_PROTO: ${EV_PROTO:-iso2}
+      EV_CONTROL_MODE: ${EV_CONTROL_MODE:-dynamic}
     volumes: [layer-data:/layer-data:ro]
     networks:
       v2g: { ipv6_address: "fd15:118::20" }

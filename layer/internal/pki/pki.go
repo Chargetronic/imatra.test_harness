@@ -39,9 +39,17 @@ func serial() *big.Int {
 // NewKey: a P-256 key.
 func NewKey() (*ecdsa.PrivateKey, error) { return ecdsa.GenerateKey(elliptic.P256(), rand.Reader) }
 
+// NewKey521: P-521, the curve of ISO 15118-20 certificates (TLS 1.3 to the EV).
+func NewKey521() (*ecdsa.PrivateKey, error) { return ecdsa.GenerateKey(elliptic.P521(), rand.Reader) }
+
 // NewRoot: a self-signed CA, 10 years.
-func NewRoot(cn string) (*Authority, error) {
-	k, err := NewKey()
+func NewRoot(cn string) (*Authority, error) { return newRoot(cn, NewKey) }
+
+// NewRoot521: a self-signed P-521 CA (the test V2G root of ISO 15118-20).
+func NewRoot521(cn string) (*Authority, error) { return newRoot(cn, NewKey521) }
+
+func newRoot(cn string, newKey func() (*ecdsa.PrivateKey, error)) (*Authority, error) {
+	k, err := newKey()
 	if err != nil {
 		return nil, err
 	}
