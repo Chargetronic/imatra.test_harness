@@ -5,6 +5,8 @@
 #   EV_PROTO=iso20   ISO 15118-20 AC first, ISO 15118-2 next (TLS 1.3 with a
 #                    test vehicle certificate); default iso2
 #   EV_CONTROL_MODE=scheduled   ISO 15118-20: the Scheduled control mode
+#   EV_TLS_GROUP, EV_METER_INFO, EV_RENEG_AFTER_LOOPS, EV_STANDBY_AFTER_LOOPS,
+#   EV_STANDBY_LOOPS, EV_ON_PAUSE, EV_RETRY_DELAY_S: see patches/README.md
 set -e
 ROOT=${V2G_ROOT:-/layer-data/pki/v2g-root.crt}
 ROOT20=${V2G20_ROOT:-/layer-data/pki/v2g20-root.crt}
@@ -18,7 +20,7 @@ if [ "${EV_PROTO:-iso2}" = iso20 ]; then
   # Josev reads one file of V2G roots: both, for either TLS version
   cat "$ROOT20" >> /ev/pki/iso15118_2/certs/v2gRootCACert.pem
   python /ev/oem_cert.py /ev/pki
-  export ENABLE_TLS_1_3=true EV_TLS13=1
+  export ENABLE_TLS_1_3=true
   echo "EV with ISO 15118-20 AC (TLS 1.3), control mode ${EV_CONTROL_MODE:-dynamic}"
 fi
 # EV_TLS=0: an EV without TLS (asks for TCP in SDP, does not insist on TLS),

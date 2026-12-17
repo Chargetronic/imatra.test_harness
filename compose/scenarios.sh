@@ -16,8 +16,11 @@
 #   compose/scenarios.sh t6        an EV without TLS: ISO 15118-2 over TCP through
 #                                  Imatra, then the EV with TLS again
 #   compose/scenarios.sh t8        ISO 15118-20 AC: the EV with -20 over TLS 1.3
-#                                  (Dynamic, then Scheduled), loop answers from the
-#                                  cache; then the ISO 15118-2 EV again
+#                                  (Dynamic with P-521 and MeterInfo, Scheduled with
+#                                  X448 and a renegotiation by the EV), loop answers
+#                                  from the cache; a limit during a Scheduled session
+#                                  makes the station ask for a renegotiation; then
+#                                  the ISO 15118-2 EV again
 #   compose/scenarios.sh t7        negative security checks (Imatra
 #                                  docs/security-review.md): foreign and expired
 #                                  certificates, reserved and wildcard CNs, foreign
@@ -349,14 +352,22 @@ t6() {
 
 # T8: ISO 15118-20 AC with Josev (limitations: ev/README.md). Needs Imatra
 # with ISO20_ENABLED=true (compose/up.sh sets it).
+ev_log_has() { $H logs --since "$1" ev 2>/dev/null | grep -c -- "$2" >/dev/null; }
+
+# T8 needs the patched Josev (ev/patches): the renegotiation, MeterInfo and
+# the key exchange groups below are not in upstream 0.31.2.
 t8() {
   log "T8: ISO 15118-20 AC ($DEV)"
   start_watch
-  local mode since
+  local mode since extra
   for mode in dynamic scheduled; do
-    EV_PROTO=iso20 EV_CONTROL_MODE=$mode $H up -d --no-deps ev >/dev/null 2>&1
+    # dynamic: P-521 key exchange and MeterInfo; scheduled: X448 and a
+    # renegotiation started by the EV (side stream 0x8101)
+    if [ "$mode" = dynamic ]; then extra="EV_TLS_GROUP=secp521r1 EV_METER_INFO=1"
+    else extra="EV_TLS_GROUP=X448 EV_RENEG_AFTER_LOOPS=2"; fi
+    env EV_PROTO=iso20 EV_CONTROL_MODE=$mode $extra $H up -d --no-deps ev >/dev/null 2>&1
     sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    log "EV restarted with ISO 15118-20, control mode $mode"
+    log "EV restarted with ISO 15118-20, control mode $mode ($extra)"
     wait_for "an ISO 15118-20 session ($mode), ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
       "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
     log "summary: $(jq -c '[.sessions[] | select(.mode == "iso15118-20")][0] | {mode, end_reason, energy_wh, duration_s}' <<<"$LAST")"
@@ -364,8 +375,33 @@ t8() {
       || station_log_has "$since" "connected (TLSv1.3 TLS_CHACHA20_POLY1305_SHA256" \
       || fail "no TLS 1.3 connection with a cipher suite of ISO 15118-20"
     station_log_has "$since" " [1-9][0-9]* cache hits" || fail "no loop answers from the cache"
+    if [ "$mode" = dynamic ]; then
+      ev_log_has "$since" "MeterInfo: meter" || fail "no MeterInfo in the loop answers"
+      log "ok: MeterInfo in the loop answers"
+    else
+      ev_log_has "$since" "Schedule renegotiation done" || fail "the EV's renegotiation did not finish"
+      log "ok: renegotiation started by the EV, on the side stream"
+    fi
     log "ok: TLS 1.3, loop answers from the cache ($mode)"
   done
+  # Scheduled: the operator's limit changes during the session; Imatra asks
+  # the EV to renegotiate (EVSENotification ScheduleRenegotiation)
+  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, scheduled; a limit during the session"
+  wait_for "a digital session charging" "$API/devices/$DEV" \
+    ".session != null and .session.phase == \"Charging\" and .session.started_at >= \"${since%Z}\""
+  local r; r=$(api -X POST "$API/devices/$DEV/limit" -d '{"limit_a": 10, "duration_s": 600}') || fail "POST limit: $r"
+  local end=$(( $(date +%s) + T_WAIT ))
+  until ev_log_has "$since" "Schedule renegotiation done"; do
+    [ "$(date +%s)" -lt "$end" ] || fail "no renegotiation after the limit"
+    sleep 2
+  done
+  ev_log_has "$since" "renegotiation on the side stream: requested by the SECC" || fail "the renegotiation was not asked by the station"
+  log "ok: limit -> ScheduleRenegotiation -> renegotiation on the side stream"
+  api -X DELETE "$API/devices/$DEV/limit" >/dev/null || true
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
   EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
   local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-2"
