@@ -236,7 +236,7 @@ index 2dd6995..10e1a98 100644
              ev_processing=Processing.FINISHED,
              charge_progress=ChargeProgress.STOP,
 diff --git a/iso15118/evcc/states/iso15118_20_states.py b/iso15118/evcc/states/iso15118_20_states.py
-index 01ad2f9..28c9d39 100644
+index 01ad2f9..7c390cc 100644
 --- a/iso15118/evcc/states/iso15118_20_states.py
 +++ b/iso15118/evcc/states/iso15118_20_states.py
 @@ -9,7 +9,9 @@ import logging
@@ -473,7 +473,7 @@ index 01ad2f9..28c9d39 100644
      """
  
      def __init__(self, comm_session: EVCCCommunicationSession):
-@@ -1264,94 +1278,310 @@ class ACChargeLoop(StateEVCC):
+@@ -1264,94 +1278,311 @@ class ACChargeLoop(StateEVCC):
              return
  
          ac_charge_loop_res: ACChargeLoopRes = cast(ACChargeLoopRes, msg)
@@ -771,8 +771,9 @@ index 01ad2f9..28c9d39 100644
 +        if not msg:
 +            return
 +        cs = self.comm_session
-+        builder = ACChargeParameterDiscovery(cs)
-+        cs.h_reneg_se_req = await builder.build_schedule_exchange_request()
++        # the same request as in the main flow; called on this state, since
++        # making another state object would make it the session's current one
++        cs.h_reneg_se_req = await ACChargeParameterDiscovery.build_schedule_exchange_request(self)
 +        cs.h_reneg_se_req.header.timestamp = clock.now()
 +        self.create_next_message(
 +            RenegScheduleExchange,
@@ -855,7 +856,7 @@ index 01ad2f9..28c9d39 100644
  
  
  # ============================================================================
-@@ -1416,7 +1646,7 @@ class DCChargeParameterDiscovery(StateEVCC):
+@@ -1416,7 +1647,7 @@ class DCChargeParameterDiscovery(StateEVCC):
          return ScheduleExchangeReq(
              header=MessageHeader(
                  session_id=self.comm_session.session_id,
@@ -864,7 +865,7 @@ index 01ad2f9..28c9d39 100644
              ),
              max_supporting_points=self.comm_session.config.max_supporting_points,
              scheduled_params=scheduled_params,
-@@ -1474,7 +1704,7 @@ class DCCableCheck(StateEVCC):
+@@ -1474,7 +1705,7 @@ class DCCableCheck(StateEVCC):
              cable_check_req = DCCableCheckReq(
                  header=MessageHeader(
                      session_id=self.comm_session.session_id,
@@ -873,7 +874,7 @@ index 01ad2f9..28c9d39 100644
                  )
              )
              self.create_next_message(
-@@ -1491,7 +1721,7 @@ class DCCableCheck(StateEVCC):
+@@ -1491,7 +1722,7 @@ class DCCableCheck(StateEVCC):
          dc_pre_charge_req = DCPreChargeReq(
              header=MessageHeader(
                  session_id=self.comm_session.session_id,
@@ -882,7 +883,7 @@ index 01ad2f9..28c9d39 100644
              ),
              ev_processing=processing,
              ev_present_voltage=present_voltage,
-@@ -1593,7 +1823,7 @@ class DCPreCharge(StateEVCC):
+@@ -1593,7 +1824,7 @@ class DCPreCharge(StateEVCC):
          power_delivery_req = PowerDeliveryReq(
              header=MessageHeader(
                  session_id=self.comm_session.session_id,
@@ -891,7 +892,7 @@ index 01ad2f9..28c9d39 100644
              ),
              ev_processing=ev_processing,
              charge_progress=charge_progress,
-@@ -1613,7 +1843,7 @@ class DCPreCharge(StateEVCC):
+@@ -1613,7 +1844,7 @@ class DCPreCharge(StateEVCC):
          dc_pre_charge_req = DCPreChargeReq(
              header=MessageHeader(
                  session_id=self.comm_session.session_id,
@@ -900,7 +901,7 @@ index 01ad2f9..28c9d39 100644
              ),
              ev_processing=processing,
              ev_present_voltage=present_voltage,
-@@ -1715,7 +1945,7 @@ class DCChargeLoop(StateEVCC):
+@@ -1715,7 +1946,7 @@ class DCChargeLoop(StateEVCC):
          dc_charge_loop_req = DCChargeLoopReq(
              header=MessageHeader(
                  session_id=self.comm_session.session_id,
@@ -909,7 +910,7 @@ index 01ad2f9..28c9d39 100644
              ),
              display_parameters=await self.comm_session.ev_controller.get_display_params(),  # noqa
              ev_present_voltage=await self.comm_session.ev_controller.get_present_voltage(),  # noqa
-@@ -1764,7 +1994,7 @@ class DCWeldingDetection(StateEVCC):
+@@ -1764,7 +1995,7 @@ class DCWeldingDetection(StateEVCC):
              session_stop_req = SessionStopReq(
                  header=MessageHeader(
                      session_id=self.comm_session.session_id,
@@ -918,7 +919,7 @@ index 01ad2f9..28c9d39 100644
                  ),
                  charging_session=ChargingSession.TERMINATE,
              )
-@@ -1781,7 +2011,7 @@ class DCWeldingDetection(StateEVCC):
+@@ -1781,7 +2012,7 @@ class DCWeldingDetection(StateEVCC):
              next_request = DCWeldingDetectionReq(
                  header=MessageHeader(
                      session_id=self.comm_session.session_id,

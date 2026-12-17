@@ -82,6 +82,9 @@ def roundtrip(msg, ns):
 async def step(state_cls, cs, res, ns):
     st = state_cls(cs)
     await st.process_message(roundtrip(res, ns), None)
+    # the session sends what its current state holds: a state must not make
+    # another state object (that one would become the current state)
+    assert cs.current_state is st, f"{state_cls.__name__}: current state replaced by {type(cs.current_state).__name__}"
     v = st.next_v2gtp_msg
     out = None
     if v is not None:
