@@ -1,0 +1,993 @@
+diff --git a/iso15118/evcc/comm_session_handler.py b/iso15118/evcc/comm_session_handler.py
+index bfbd0b9..b13c1c8 100644
+--- a/iso15118/evcc/comm_session_handler.py
++++ b/iso15118/evcc/comm_session_handler.py
+@@ -8,6 +8,7 @@ with the SECC to properly exchange all messages in a V2G communication session.
+ """
+ 
+ import asyncio
++import os
+ import logging
+ from asyncio.streams import StreamReader, StreamWriter
+ from ipaddress import IPv6Address
+@@ -426,6 +427,10 @@ class CommunicationSessionHandler:
+                 f"{exc.__class__.__name__} when trying to connect "
+                 f"to host {host} and port {port}"
+             )
++            # Harness: a failed TCP/TLS connection (e.g. the TLS handshake
++            # aborted by the station) starts a new SDP cycle, as a stopped
++            # session does; upstream waited forever here
++            await self.retry_after_failure(f"connection failed: {exc}")
+             return
+ 
+         comm_session = EVCCCommunicationSession(
+@@ -452,6 +457,19 @@ class CommunicationSessionHandler:
+             )
+             return
+ 
++    async def retry_after_failure(self, reason: str):
++        """Harness: a new SDP cycle after a failed connection or session; when
++        all cycles are used up the process ends (exit code 1), so that the
++        caller can start the EV anew."""
++        delay = float(os.environ.get("EV_RETRY_DELAY_S", "2"))
++        logger.info(f"New SDP cycle in {delay} s ({reason})")
++        await asyncio.sleep(delay)
++        try:
++            await self.restart_sdp(True)
++        except SDPFailedError as exc:
++            logger.error(f"{exc}; ending the EV process")
++            os._exit(1)
++
+     async def process_incoming_udp_packet(self, message: UDPPacketNotification):
+         """
+         We expect this to be an SDP response from the UDP server.
+@@ -555,19 +573,15 @@ class CommunicationSessionHandler:
+                     try:
+                         await self.restart_sdp(False)
+                     except SDPFailedError as exc:
+-                        logger.exception(exc)
+-                        # TODO not sure what else to do here
++                        # Harness: no SECC answered; a new cycle, or the end
++                        await self.retry_after_failure(str(exc))
+                 elif isinstance(notification, StopNotification):
+                     await cancel_task(self.comm_session[1])
+                     del self.comm_session
+                     if notification.successful:
+                         break
+                     else:
+-                        try:
+-                            await self.restart_sdp(True)
+-                        except SDPFailedError as exc:
+-                            logger.exception(exc)
+-                            # TODO not sure what else to do here
++                        await self.retry_after_failure(notification.reason)
+                 else:
+                     logger.warning(
+                         "Communication session handler received "
+diff --git a/iso15118/evcc/controller/simulator.py b/iso15118/evcc/controller/simulator.py
+index ef05336..f0a6fff 100644
+--- a/iso15118/evcc/controller/simulator.py
++++ b/iso15118/evcc/controller/simulator.py
+@@ -8,6 +8,7 @@ import logging
+ import random
+ from typing import List, Optional, Tuple, Union
+ 
++from iso15118.evcc import harness_ext
+ from iso15118.evcc import EVCCConfig
+ from iso15118.evcc.controller.interface import ChargeParamsV2, EVControllerInterface
+ from iso15118.shared.exceptions import InvalidProtocolError, MACAddressNotFound
+@@ -188,10 +189,25 @@ class SimEVController(EVControllerInterface):
+     ) -> SelectedEnergyService:
+         """Overrides EVControllerInterface.select_energy_service_v20()."""
+         top_of_list: MatchedService = services[0]
++        # Harness: the parameter set of the control mode set by EV_CONTROL_MODE
++        # (upstream: the first one offered)
++        wanted = 1 if harness_ext.CONTROL_MODE == "scheduled" else 2
++        parameter_set = next(
++            (
++                ps
++                for ps in top_of_list.parameter_sets
++                if any(
++                    getattr(p.name, "value", p.name) == "ControlMode"
++                    and p.int_value == wanted
++                    for p in ps.parameters
++                )
++            ),
++            top_of_list.parameter_sets[0],
++        )
+         selected_service = SelectedEnergyService(
+             service=top_of_list.service,
+             is_free=top_of_list.is_free,
+-            parameter_set=top_of_list.parameter_sets[0],
++            parameter_set=parameter_set,
+         )
+         return selected_service
+ 
+@@ -410,8 +426,9 @@ class SimEVController(EVControllerInterface):
+             power_tolerance_acceptance=PowerToleranceAcceptance.CONFIRMED,
+         )
+ 
++        # The profile follows the schedule: same time anchor (V2G20-1861)
+         ev_power_profile = EVPowerProfile(
+-            time_anchor=0,
++            time_anchor=charging_schedule.time_anchor,
+             entry_list=ev_power_profile_entry_list,
+             scheduled_profile=scheduled_profile,
+         )
+@@ -443,8 +460,9 @@ class SimEVController(EVControllerInterface):
+             entries=[ev_power_schedule_entry]
+         )
+ 
++        # Dynamic: the profile starts now, in SECC time
+         ev_power_profile = EVPowerProfile(
+-            time_anchor=0,
++            time_anchor=harness_ext.clock.now(),
+             entry_list=ev_power_profile_entry_list,
+             dynamic_profile=DynamicEVPowerProfile(),
+         )
+diff --git a/iso15118/evcc/harness_ext.py b/iso15118/evcc/harness_ext.py
+new file mode 100644
+index 0000000..f07c9ba
+--- /dev/null
++++ b/iso15118/evcc/harness_ext.py
+@@ -0,0 +1,83 @@
++"""Chargetronic test-harness extensions to Josev 0.31.2 (the ISO 15118-20 AC EV).
++
++Everything an EV does differently in the harness is set here from the
++environment; without these variables Josev behaves as upstream, except for the
++fixes to the standard (time stamps in microseconds of SECC time, TimeAnchor,
++notifications in the AC charge loop, recovery after a failed connection).
++
++  EV_CONTROL_MODE         dynamic (default) | scheduled: the parameter set picked
++                          in ServiceSelection (upstream: the first one offered)
++  EV_TLS_GROUP            TLS 1.3 key exchange group: secp521r1 | X448; empty:
++                          OpenSSL's default list (both are in it). Upstream pins
++                          prime256v1, which ISO 15118-20 does not allow
++                          (V2G20-2319, -2674)
++  EV_METER_INFO           1: MeterInfoRequested = true in every AC_ChargeLoopReq
++  EV_RENEG_AFTER_LOOPS    N > 0: the EV starts one schedule renegotiation on the
++                          side stream 0x8101 after N charge loops (V2G20-1046)
++  EV_STANDBY_AFTER_LOOPS  N > 0: the EV enters a standby period after N loops
++                          (PowerDelivery Standby, V2G20-2193) ...
++  EV_STANDBY_LOOPS        ... and leaves it after this many loops (default 3)
++                          with PowerDelivery Start (V2G20-1393)
++  EV_ON_PAUSE             pause (default) | standby: the answer to the SECC's
++                          EVSENotification Pause (V2G20-1850)
++"""
++
++import logging
++import os
++import time
++
++logger = logging.getLogger(__name__)
++
++
++def _int(name: str, default: int = 0) -> int:
++    try:
++        return int(os.environ.get(name, default))
++    except ValueError:
++        logger.warning(f"{name}: not a number, using {default}")
++        return default
++
++
++CONTROL_MODE = os.environ.get("EV_CONTROL_MODE", "dynamic").strip().lower()
++TLS_GROUP = os.environ.get("EV_TLS_GROUP", "").strip()
++METER_INFO = os.environ.get("EV_METER_INFO", "0") == "1"
++RENEG_AFTER_LOOPS = _int("EV_RENEG_AFTER_LOOPS")
++STANDBY_AFTER_LOOPS = _int("EV_STANDBY_AFTER_LOOPS")
++STANDBY_LOOPS = max(1, _int("EV_STANDBY_LOOPS", 3))
++ON_PAUSE = os.environ.get("EV_ON_PAUSE", "pause").strip().lower()
++
++
++class SeccClock:
++    """Header time stamps in SECC time at microsecond resolution (V2G20-1534).
++
++    SessionSetupReq carries the EV's best guess of SECC time, i.e. UTC
++    (V2G20-1535); SessionSetupRes sets the reference (V2G20-1536); from then
++    on every time stamp is the local clock plus that offset and rises with
++    each message (V2G20-1537).
++    """
++
++    def __init__(self):
++        self.offset_us = 0
++        self.last_us = 0
++
++    @staticmethod
++    def _local_us() -> int:
++        return int(time.time() * 1_000_000)
++
++    def guess(self) -> int:
++        self.offset_us, self.last_us = 0, 0
++        return self._local_us()
++
++    def sync(self, secc_us: int):
++        self.offset_us = int(secc_us) - self._local_us()
++        self.last_us = 0
++        logger.info(f"SECC time offset {self.offset_us / 1e6:+.3f} s")
++
++    def now(self) -> int:
++        t = self._local_us() + self.offset_us
++        if t <= self.last_us:
++            t = self.last_us + 1
++        self.last_us = t
++        return t
++
++
++clock = SeccClock()
+diff --git a/iso15118/evcc/states/evcc_state.py b/iso15118/evcc/states/evcc_state.py
+index 2dd6995..10e1a98 100644
+--- a/iso15118/evcc/states/evcc_state.py
++++ b/iso15118/evcc/states/evcc_state.py
+@@ -8,6 +8,7 @@ import time
+ from abc import ABC
+ from typing import Optional, Type, TypeVar, Union
+ 
++from iso15118.evcc.harness_ext import clock
+ from iso15118.evcc.comm_session_handler import EVCCCommunicationSession
+ from iso15118.shared.messages.app_protocol import (
+     SupportedAppProtocolReq,
+@@ -254,7 +255,7 @@ class StateEVCC(State, ABC):
+         power_delivery_req = PowerDeliveryReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             ev_processing=Processing.FINISHED,
+             charge_progress=ChargeProgress.STOP,
+diff --git a/iso15118/evcc/states/iso15118_20_states.py b/iso15118/evcc/states/iso15118_20_states.py
+index 01ad2f9..7c390cc 100644
+--- a/iso15118/evcc/states/iso15118_20_states.py
++++ b/iso15118/evcc/states/iso15118_20_states.py
+@@ -9,7 +9,9 @@ import logging
+ import time
+ from typing import Any, List, Union, cast
+ 
++from iso15118.evcc import harness_ext
+ from iso15118.evcc.comm_session_handler import EVCCCommunicationSession
++from iso15118.evcc.harness_ext import clock
+ from iso15118.evcc.states.evcc_state import StateEVCC
+ from iso15118.shared.exceptions import PrivateKeyReadError
+ from iso15118.shared.exi_codec import EXI
+@@ -41,6 +43,7 @@ from iso15118.shared.messages.iso15118_20.common_messages import (
+     AuthorizationSetupRes,
+     CertificateInstallationReq,
+     ChannelSelection,
++    ChargeProgress as ChargeProgressV20,
+     ChargingSession,
+     EIMAuthReqParams,
+     MatchedService,
+@@ -142,10 +145,13 @@ class SessionSetup(StateEVCC):
+ 
+         self.comm_session.session_id = msg.header.session_id
+         self.comm_session.evse_id = session_setup_res.evse_id
++        # SessionSetupRes sets the SECC time that all later time stamps
++        # follow (V2G20-1536, -1537)
++        clock.sync(msg.header.timestamp)
+ 
+         auth_setup_req = AuthorizationSetupReq(
+             header=MessageHeader(
+-                session_id=self.comm_session.session_id, timestamp=time.time()
++                session_id=self.comm_session.session_id, timestamp=clock.now()
+             )
+         )
+ 
+@@ -223,7 +229,7 @@ class AuthorizationSetup(StateEVCC):
+                 cert_install_req = CertificateInstallationReq(
+                     header=MessageHeader(
+                         session_id=self.comm_session.session_id,
+-                        timestamp=time.time(),
++                        timestamp=clock.now(),
+                         signature=signature,
+                     ),
+                     oem_prov_cert_chain=oem_prov_cert_chain,
+@@ -296,7 +302,7 @@ class AuthorizationSetup(StateEVCC):
+         auth_req = AuthorizationReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+                 signature=signature,
+             ),
+             selected_auth_service=AuthEnum.PNC if pnc_params else AuthEnum.EIM,
+@@ -376,7 +382,7 @@ class Authorization(StateEVCC):
+             service_discovery_req = ServiceDiscoveryReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 )
+                 # To limit the list of requested VAS services, set supported_service_ids
+             )
+@@ -404,7 +410,7 @@ class Authorization(StateEVCC):
+             auth_req = AuthorizationReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                     signature=(
+                         self.comm_session.authorization_req_message.header.signature
+                     ),
+@@ -485,7 +491,7 @@ class ServiceDiscovery(StateEVCC):
+             session_stop_req = SessionStopReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 charging_session=ChargingSession.TERMINATE,
+                 # See "3.5.2. Error handling" in CharIN Implementation Guide for DC BPT
+@@ -523,7 +529,7 @@ class ServiceDiscovery(StateEVCC):
+         service_detail_req = ServiceDetailReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             service_id=self.comm_session.service_details_to_request.pop(),
+         )
+@@ -572,7 +578,7 @@ class ServiceDetail(StateEVCC):
+             service_detail_req = ServiceDetailReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 service_id=self.comm_session.service_details_to_request.pop(),
+             )
+@@ -596,7 +602,7 @@ class ServiceDetail(StateEVCC):
+             session_stop_req = SessionStopReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 charging_session=ChargingSession.TERMINATE,
+                 ev_termination_explanation="Control mode parameter missing",
+@@ -646,7 +652,7 @@ class ServiceDetail(StateEVCC):
+         service_selection_req = ServiceSelectionReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             selected_energy_service=selected_energy_service,
+             selected_vas_list=selected_vas_list if selected_vas_list else None,
+@@ -731,7 +737,7 @@ class ServiceSelection(StateEVCC):
+             next_req = ACChargeParameterDiscoveryReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 ac_params=ac_params,
+                 bpt_ac_params=bpt_ac_params,
+@@ -764,7 +770,7 @@ class ServiceSelection(StateEVCC):
+             next_req = DCChargeParameterDiscoveryReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 dc_params=dc_params,
+                 bpt_dc_params=bpt_dc_params,
+@@ -862,7 +868,7 @@ class ScheduleExchange(StateEVCC):
+                 power_delivery_req = PowerDeliveryReq(
+                     header=MessageHeader(
+                         session_id=self.comm_session.session_id,
+-                        timestamp=time.time(),
++                        timestamp=clock.now(),
+                     ),
+                     ev_processing=ev_processing,
+                     charge_progress=charge_progress,
+@@ -881,7 +887,7 @@ class ScheduleExchange(StateEVCC):
+                 cable_check_req = DCCableCheckReq(
+                     header=MessageHeader(
+                         session_id=self.comm_session.session_id,
+-                        timestamp=time.time(),
++                        timestamp=clock.now(),
+                     )
+                 )
+                 self.create_next_message(
+@@ -926,6 +932,7 @@ class PowerDelivery(StateEVCC):
+         if self.comm_session.charging_session_stop_v20 in (
+             ChargingSession.SERVICE_RENEGOTIATION,
+             ChargingSession.TERMINATE,
++            ChargingSession.PAUSE,  # harness: a pause asked by the SECC
+         ):
+             await self.comm_session.ev_controller.enable_charging(False)
+             if self.comm_session.selected_energy_service.service in [
+@@ -935,7 +942,7 @@ class PowerDelivery(StateEVCC):
+                 welding_detection_req = DCWeldingDetectionReq(
+                     header=MessageHeader(
+                         session_id=self.comm_session.session_id,
+-                        timestamp=time.time(),
++                        timestamp=clock.now(),
+                     ),
+                     ev_processing=Processing.ONGOING,
+                 )
+@@ -950,7 +957,7 @@ class PowerDelivery(StateEVCC):
+                 session_stop_req = SessionStopReq(
+                     header=MessageHeader(
+                         session_id=self.comm_session.session_id,
+-                        timestamp=time.time(),
++                        timestamp=clock.now(),
+                     ),
+                     charging_session=self.comm_session.charging_session_stop_v20,
+                 )
+@@ -1001,14 +1008,14 @@ class PowerDelivery(StateEVCC):
+             ac_charge_loop_req = ACChargeLoopReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 display_parameters=await self.comm_session.ev_controller.get_display_params(),  # noqa
+                 scheduled_params=scheduled_params,
+                 dynamic_params=dynamic_params,
+                 bpt_scheduled_params=bpt_scheduled_params,
+                 bpt_dynamic_params=bpt_dynamic_params,
+-                meter_info_requested=False,
++                meter_info_requested=harness_ext.METER_INFO,
+             )
+ 
+             self.create_next_message(
+@@ -1042,7 +1049,7 @@ class PowerDelivery(StateEVCC):
+             dc_charge_loop_req = DCChargeLoopReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 display_parameters=await ev_controller.get_display_params(),
+                 ev_present_voltage=await ev_controller.get_present_voltage(),
+@@ -1104,7 +1111,7 @@ class PowerDelivery(StateEVCC):
+         power_delivery_req = PowerDeliveryReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             ev_processing=ev_processing,
+             charge_progress=charge_progress,
+@@ -1231,7 +1238,7 @@ class ACChargeParameterDiscovery(StateEVCC):
+         return ScheduleExchangeReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             max_supporting_points=self.comm_session.config.max_supporting_points,
+             scheduled_params=scheduled_params,
+@@ -1243,6 +1250,13 @@ class ACChargeLoop(StateEVCC):
+     """
+     The ISO 15118-20 state in which the EVCC processes an
+     ACChargeLoopRes from the SECC.
++
++    Harness: the SECC's notifications are handled as the standard asks
++    (upstream ended the session on anything but Terminate and
++    ServiceRenegotiation): ScheduleRenegotiation on the side stream 0x8101
++    (V2G20-1045 to -1050), Pause by pausing the session or a standby period
++    (V2G20-1850), ExitStandby by PowerDelivery Start (V2G20-1854). The EV can
++    also start a renegotiation or a standby period itself (harness_ext).
+     """
+ 
+     def __init__(self, comm_session: EVCCCommunicationSession):
+@@ -1264,94 +1278,311 @@ class ACChargeLoop(StateEVCC):
+             return
+ 
+         ac_charge_loop_res: ACChargeLoopRes = cast(ACChargeLoopRes, msg)
++        cs = self.comm_session
++        cs.h_loops = getattr(cs, "h_loops", 0) + 1
++        if ac_charge_loop_res.meter_info:
++            mi = ac_charge_loop_res.meter_info
++            logger.info(
++                f"MeterInfo: meter {mi.meter_id}, "
++                f"{mi.charged_energy_reading_wh} Wh charged"
++            )
+ 
+         # Before checking if we should continue charging,
+-        # check if SECC requested a renegotiation.
++        # check if SECC requested an action.
+         # evse_status field in ACChargeLoopRes is optional
+         if ac_charge_loop_res.evse_status:
+-            renegotiation = False
+             evse_notification = ac_charge_loop_res.evse_status.evse_notification
+-            if evse_notification not in [
+-                EVSENotification.SERVICE_RENEGOTIATION,
+-                EVSENotification.TERMINATE,
+-            ]:
+-                raise NotImplementedError(
+-                    f"Processing for EVSE Notification "
+-                    f"{evse_notification} is not "
+-                    f"supported at the moment"
+-                )
+-            if evse_notification == EVSENotification.SERVICE_RENEGOTIATION:
+-                renegotiation = True
+-            self.stop_v20_charging(
+-                next_state=PowerDelivery, renegotiate_requested=renegotiation
++            logger.info(
++                f"EVSENotification {evse_notification} "
++                f"(NotificationMaxDelay "
++                f"{ac_charge_loop_res.evse_status.notification_max_delay} s)"
+             )
++            if evse_notification == EVSENotification.TERMINATE:
++                # V2G20-1960
++                self.stop_v20_charging(next_state=PowerDelivery)
++                return
++            if evse_notification == EVSENotification.SERVICE_RENEGOTIATION:
++                self.stop_v20_charging(
++                    next_state=PowerDelivery, renegotiate_requested=True
++                )
++                return
++            if evse_notification == EVSENotification.SCHEDULE_RENEGOTIATION:
++                await start_schedule_renegotiation(self, "requested by the SECC")
++                return
++            if evse_notification == EVSENotification.PAUSE:
++                if harness_ext.ON_PAUSE == "standby":
++                    if not getattr(cs, "h_standby", False):
++                        await enter_standby(self, "the SECC asked for a pause")
++                        return
++                else:
++                    # V2G20-1850, -1540: stop the energy transfer, then
++                    # SessionStopReq with ChargingSession Pause
++                    logger.info("Pausing the session: the SECC asked for it")
++                    self.stop_v20_charging(next_state=PowerDelivery)
++                    cs.charging_session_stop_v20 = ChargingSession.PAUSE
++                    return
++            elif evse_notification == EVSENotification.EXIT_STANDBY:
++                if getattr(cs, "h_standby", False):
++                    await exit_standby(self, "the SECC asked for it")
++                    return
++                logger.info("ExitStandby outside a standby period: ignored")
++            elif evse_notification == EVSENotification.METERING_CONFIRMATION:
++                # Only with Plug & Charge (V2G20-2704); this EV uses EIM
++                logger.warning("MeteringConfirmation without PnC: ignored")
++
++        if getattr(cs, "h_standby", False):
++            cs.h_standby_loops = getattr(cs, "h_standby_loops", 0) + 1
++            if (
++                harness_ext.STANDBY_AFTER_LOOPS
++                and cs.h_standby_loops >= harness_ext.STANDBY_LOOPS
++            ):
++                await exit_standby(self, f"after {cs.h_standby_loops} loops")
++                return
++        elif (
++            harness_ext.RENEG_AFTER_LOOPS
++            and not getattr(cs, "h_reneg_done", False)
++            and cs.h_loops >= harness_ext.RENEG_AFTER_LOOPS
++        ):
++            cs.h_reneg_done = True
++            await start_schedule_renegotiation(self, f"by the EV after {cs.h_loops} loops")
++            return
++        elif (
++            harness_ext.STANDBY_AFTER_LOOPS
++            and not getattr(cs, "h_standby_done", False)
++            and cs.h_loops >= harness_ext.STANDBY_AFTER_LOOPS
++        ):
++            cs.h_standby_done = True
++            await enter_standby(self, f"by the EV after {cs.h_loops} loops")
++            return
+ 
+-        elif await self.comm_session.ev_controller.continue_charging():
++        if await cs.ev_controller.continue_charging():
+             try:
+-                delay: int = (
+-                    await self.comm_session.ev_controller.charge_loop_delay()
+-                )  # noqa
++                delay: int = await cs.ev_controller.charge_loop_delay()  # noqa
+                 logger.info(f"Next ChargeLoop Req in {delay} seconds")
+                 await asyncio.sleep(delay)
+             except Exception as e:
+                 logger.info(f"No delay for the next ChargeLoop Req. Reason {e}")
+-            scheduled_params, dynamic_params = None, None
+-            bpt_scheduled_params, bpt_dynamic_params = None, None
+-            selected_energy_service = self.comm_session.selected_energy_service
+-            control_mode = self.comm_session.control_mode
+-            ev_controller = self.comm_session.ev_controller
+-
+-            # TODO You might want to change certain request params based on the values
+-            #      in the response
+-
+-            if selected_energy_service.service in [ServiceV20.AC, ServiceV20.AC_BPT]:
+-                charging_loop_params = (
+-                    await ev_controller.get_ac_charge_loop_params_v20(  # noqa
+-                        control_mode, selected_energy_service.service
+-                    )
+-                )
+-                if selected_energy_service.service == ServiceV20.AC:
+-                    if control_mode == ControlMode.SCHEDULED:
+-                        scheduled_params = charging_loop_params
+-                    else:
+-                        # Dynamic
+-                        dynamic_params = charging_loop_params
+-                else:
+-                    # AC_BPT
+-                    if control_mode == ControlMode.SCHEDULED:
+-                        bpt_scheduled_params = charging_loop_params
+-                    else:
+-                        # Dynamic
+-                        bpt_dynamic_params = charging_loop_params
+-            else:
+-                logger.error(
+-                    f"This shouldn't happen. {selected_energy_service.service} "
+-                    f"not expected here."
+-                )
+-                return
++            await send_ac_charge_loop_req(self)
++        else:
++            self.stop_v20_charging(next_state=PowerDelivery)
+ 
+-            ac_charge_loop_req = ACChargeLoopReq(
+-                header=MessageHeader(
+-                    session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
+-                ),
+-                display_parameters=await self.comm_session.ev_controller.get_display_params(),  # noqa
+-                scheduled_params=scheduled_params,
+-                dynamic_params=dynamic_params,
+-                bpt_scheduled_params=bpt_scheduled_params,
+-                bpt_dynamic_params=bpt_dynamic_params,
+-                meter_info_requested=False,
++
++async def send_ac_charge_loop_req(state: StateEVCC):
++    """The next AC_ChargeLoopReq on the main stream."""
++    cs = state.comm_session
++    scheduled_params, dynamic_params = None, None
++    bpt_scheduled_params, bpt_dynamic_params = None, None
++    selected_energy_service = cs.selected_energy_service
++    control_mode = cs.control_mode
++    ev_controller = cs.ev_controller
++
++    if selected_energy_service.service not in [ServiceV20.AC, ServiceV20.AC_BPT]:
++        logger.error(
++            f"This shouldn't happen. {selected_energy_service.service} "
++            f"not expected here."
++        )
++        return
++    charging_loop_params = await ev_controller.get_ac_charge_loop_params_v20(
++        control_mode, selected_energy_service.service
++    )
++    if selected_energy_service.service == ServiceV20.AC:
++        if control_mode == ControlMode.SCHEDULED:
++            scheduled_params = charging_loop_params
++        else:
++            dynamic_params = charging_loop_params
++    else:
++        if control_mode == ControlMode.SCHEDULED:
++            bpt_scheduled_params = charging_loop_params
++        else:
++            bpt_dynamic_params = charging_loop_params
++
++    ac_charge_loop_req = ACChargeLoopReq(
++        header=MessageHeader(session_id=cs.session_id, timestamp=clock.now()),
++        display_parameters=await ev_controller.get_display_params(),
++        scheduled_params=scheduled_params,
++        dynamic_params=dynamic_params,
++        bpt_scheduled_params=bpt_scheduled_params,
++        bpt_dynamic_params=bpt_dynamic_params,
++        meter_info_requested=harness_ext.METER_INFO,
++    )
++    state.create_next_message(
++        ACChargeLoop,
++        ac_charge_loop_req,
++        Timeouts.AC_CHARGE_LOOP_REQ,
++        Namespace.ISO_V20_AC,
++        ISOV20PayloadTypes.AC_MAINSTREAM,
++    )
++
++
++async def enter_standby(state: StateEVCC, why: str):
++    """PowerDeliveryReq Standby after AC_ChargeLoopRes (V2G20-2193, -2116);
++    after the answer the loop goes on (V2G20-2113)."""
++    cs = state.comm_session
++    logger.info(f"Entering a standby period: {why}")
++    cs.h_standby, cs.h_standby_loops = True, 0
++    await cs.ev_controller.enable_charging(False)
++    # The profile sent with Standby says 0 W from now on (V2G20-2116, -1061)
++    profile = await ev_power_profile_for(cs, cs.schedule_exchange_res)
++    first = profile.entry_list.entries[0]
++    profile.entry_list.entries = [
++        first.__class__(duration=first.duration, power=RationalNumber(exponent=0, value=0))
++    ]
++    req = PowerDeliveryReq(
++        header=MessageHeader(session_id=cs.session_id, timestamp=clock.now()),
++        ev_processing=Processing.FINISHED,
++        charge_progress=ChargeProgressV20.STANDBY,
++        ev_power_profile=profile,
++    )
++    state.create_next_message(
++        PowerDelivery,
++        req,
++        Timeouts.POWER_DELIVERY_REQ,
++        Namespace.ISO_V20_COMMON_MSG,
++        ISOV20PayloadTypes.MAINSTREAM,
++    )
++
++
++async def exit_standby(state: StateEVCC, why: str):
++    """PowerDeliveryReq Start after AC_ChargeLoopRes (V2G20-1393), with the
++    power profile of the schedule in force."""
++    cs = state.comm_session
++    logger.info(f"Leaving the standby period: {why}")
++    cs.h_standby = False
++    await cs.ev_controller.enable_charging(True)
++    await PowerDelivery.create_new_power_delivery_req(state, cs.schedule_exchange_res)
++
++
++async def ev_power_profile_for(cs, schedule_exchange_res: ScheduleExchangeRes):
++    """The EV's power profile for a ScheduleExchangeRes. The simulator says
++    "not ready" at random; a renegotiation waits for it here (a few tries)."""
++    for _ in range(20):
++        if cs.control_mode == ControlMode.SCHEDULED:
++            profile, _p = await cs.ev_controller.process_scheduled_se_params(
++                schedule_exchange_res.scheduled_params,
++                schedule_exchange_res.go_to_pause,
+             )
++        else:
++            profile, _p = await cs.ev_controller.process_dynamic_se_params(
++                schedule_exchange_res.dynamic_params,
++                schedule_exchange_res.go_to_pause,
++            )
++        if profile:
++            return profile
++    raise RuntimeError("the simulator gave no power profile")
++
++
++async def start_schedule_renegotiation(state: StateEVCC, why: str):
++    """First message of a schedule renegotiation: AC_ChargeParameterDiscoveryReq
++    on the side stream 0x8101 (V2G20-1045, -1046), after at least one
++    AC_ChargeLoopReq (V2G20-1846). This EV sends one request at a time, so the
++    main loop waits for the side stream (well inside its timeouts)."""
++    cs = state.comm_session
++    logger.info(f"Schedule renegotiation on the side stream: {why}")
++    ac_params = await cs.ev_controller.get_charge_params_v20(cs.selected_energy_service)
++    req = ACChargeParameterDiscoveryReq(
++        header=MessageHeader(session_id=cs.session_id, timestamp=clock.now()),
++        ac_params=ac_params,
++    )
++    state.create_next_message(
++        RenegACChargeParameterDiscovery,
++        req,
++        Timeouts.CHARGE_PARAMETER_DISCOVERY_REQ,
++        Namespace.ISO_V20_AC,
++        ISOV20PayloadTypes.SCHEDULE_RENEGOTIATION,
++    )
++
++
++class RenegACChargeParameterDiscovery(StateEVCC):
++    """Schedule renegotiation, side stream: AC_ChargeParameterDiscoveryRes ->
++    ScheduleExchangeReq (V2G20-1047, -1048)."""
++
++    # what arrives on 0x8101 in this state (the payload type alone does not
++    # say which schema; comm_session.get_exi_ns asks the state)
++    reneg_rx_ns = Namespace.ISO_V20_AC
++
++    def __init__(self, comm_session: EVCCCommunicationSession):
++        super().__init__(comm_session, Timeouts.CHARGE_PARAMETER_DISCOVERY_REQ)
++
++    async def process_message(self, message, message_exi: bytes = None):
++        msg: V2GMessageV20 = self.check_msg_v20(message, ACChargeParameterDiscoveryRes)
++        if not msg:
++            return
++        cs = self.comm_session
++        # the same request as in the main flow; called on this state, since
++        # making another state object would make it the session's current one
++        cs.h_reneg_se_req = await ACChargeParameterDiscovery.build_schedule_exchange_request(self)
++        cs.h_reneg_se_req.header.timestamp = clock.now()
++        self.create_next_message(
++            RenegScheduleExchange,
++            cs.h_reneg_se_req,
++            Timeouts.SCHEDULE_EXCHANGE_REQ,
++            Namespace.ISO_V20_COMMON_MSG,
++            ISOV20PayloadTypes.SCHEDULE_RENEGOTIATION,
++        )
+ 
++
++class RenegScheduleExchange(StateEVCC):
++    """Schedule renegotiation, side stream: ScheduleExchangeRes -> the same
++    request again while Ongoing (V2G20-2714), or PowerDeliveryReq with the new
++    profile (V2G20-2317)."""
++
++    reneg_rx_ns = Namespace.ISO_V20_COMMON_MSG
++
++    def __init__(self, comm_session: EVCCCommunicationSession):
++        super().__init__(comm_session, Timeouts.SCHEDULE_EXCHANGE_REQ)
++
++    async def process_message(self, message, message_exi: bytes = None):
++        msg: V2GMessageV20 = self.check_msg_v20(message, ScheduleExchangeRes)
++        if not msg:
++            return
++        cs = self.comm_session
++        res: ScheduleExchangeRes = cast(ScheduleExchangeRes, msg)
++        if res.evse_processing == Processing.ONGOING:
++            # another unaltered request (V2G20-2714); only the time stamp rises
++            cs.h_reneg_se_req.header.timestamp = clock.now()
+             self.create_next_message(
+-                ACChargeLoop,
+-                ac_charge_loop_req,
+-                Timeouts.AC_CHARGE_LOOP_REQ,
+-                Namespace.ISO_V20_AC,
+-                ISOV20PayloadTypes.AC_MAINSTREAM,
++                RenegScheduleExchange,
++                cs.h_reneg_se_req,
++                Timeouts.SCHEDULE_EXCHANGE_REQ,
++                Namespace.ISO_V20_COMMON_MSG,
++                ISOV20PayloadTypes.SCHEDULE_RENEGOTIATION,
+             )
+-        else:
+-            self.stop_v20_charging(next_state=PowerDelivery)
++            return
++        cs.h_reneg_res = res
++        profile = await ev_power_profile_for(cs, res)
++        req = PowerDeliveryReq(
++            header=MessageHeader(session_id=cs.session_id, timestamp=clock.now()),
++            ev_processing=Processing.FINISHED,
++            charge_progress=ChargeProgressV20.SCHEDULE_RENEGOTIATION,
++            ev_power_profile=profile,
++        )
++        self.create_next_message(
++            RenegPowerDelivery,
++            req,
++            Timeouts.POWER_DELIVERY_REQ,
++            Namespace.ISO_V20_COMMON_MSG,
++            ISOV20PayloadTypes.SCHEDULE_RENEGOTIATION,
++        )
++
++
++class RenegPowerDelivery(StateEVCC):
++    """Schedule renegotiation, side stream: PowerDeliveryRes OK ends it
++    (V2G20-1049); the new profile applies from the next AC_ChargeLoopReq on
++    the main stream (V2G20-1050)."""
++
++    reneg_rx_ns = Namespace.ISO_V20_COMMON_MSG
++
++    def __init__(self, comm_session: EVCCCommunicationSession):
++        super().__init__(comm_session, Timeouts.POWER_DELIVERY_REQ)
++
++    async def process_message(self, message, message_exi: bytes = None):
++        msg: V2GMessageV20 = self.check_msg_v20(message, PowerDeliveryRes)
++        if not msg:
++            return
++        cs = self.comm_session
++        cs.schedule_exchange_res = cs.h_reneg_res
++        logger.info("Schedule renegotiation done; back to the charge loop")
++        await send_ac_charge_loop_req(self)
+ 
+ 
+ # ============================================================================
+@@ -1416,7 +1647,7 @@ class DCChargeParameterDiscovery(StateEVCC):
+         return ScheduleExchangeReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             max_supporting_points=self.comm_session.config.max_supporting_points,
+             scheduled_params=scheduled_params,
+@@ -1474,7 +1705,7 @@ class DCCableCheck(StateEVCC):
+             cable_check_req = DCCableCheckReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 )
+             )
+             self.create_next_message(
+@@ -1491,7 +1722,7 @@ class DCCableCheck(StateEVCC):
+         dc_pre_charge_req = DCPreChargeReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             ev_processing=processing,
+             ev_present_voltage=present_voltage,
+@@ -1593,7 +1824,7 @@ class DCPreCharge(StateEVCC):
+         power_delivery_req = PowerDeliveryReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             ev_processing=ev_processing,
+             charge_progress=charge_progress,
+@@ -1613,7 +1844,7 @@ class DCPreCharge(StateEVCC):
+         dc_pre_charge_req = DCPreChargeReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             ev_processing=processing,
+             ev_present_voltage=present_voltage,
+@@ -1715,7 +1946,7 @@ class DCChargeLoop(StateEVCC):
+         dc_charge_loop_req = DCChargeLoopReq(
+             header=MessageHeader(
+                 session_id=self.comm_session.session_id,
+-                timestamp=time.time(),
++                timestamp=clock.now(),
+             ),
+             display_parameters=await self.comm_session.ev_controller.get_display_params(),  # noqa
+             ev_present_voltage=await self.comm_session.ev_controller.get_present_voltage(),  # noqa
+@@ -1764,7 +1995,7 @@ class DCWeldingDetection(StateEVCC):
+             session_stop_req = SessionStopReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 charging_session=ChargingSession.TERMINATE,
+             )
+@@ -1781,7 +2012,7 @@ class DCWeldingDetection(StateEVCC):
+             next_request = DCWeldingDetectionReq(
+                 header=MessageHeader(
+                     session_id=self.comm_session.session_id,
+-                    timestamp=time.time(),
++                    timestamp=clock.now(),
+                 ),
+                 ev_processing=processing,
+             )
+diff --git a/iso15118/evcc/states/sap_states.py b/iso15118/evcc/states/sap_states.py
+index 0c75c56..b06f6f2 100644
+--- a/iso15118/evcc/states/sap_states.py
++++ b/iso15118/evcc/states/sap_states.py
+@@ -9,6 +9,7 @@ import logging
+ import time
+ from typing import Type, Union
+ 
++from iso15118.evcc.harness_ext import clock
+ from iso15118.evcc import evcc_settings
+ from iso15118.evcc.comm_session_handler import EVCCCommunicationSession
+ from iso15118.evcc.states.din_spec_states import SessionSetup as SessionSetupDINSPEC
+@@ -132,7 +133,8 @@ class SupportedAppProtocol(StateEVCC):
+                         protocol.protocol_ns
+                     )
+                     header = MessageHeaderV20(
+-                        session_id=self.get_session_id(length=8), timestamp=time.time()
++                        session_id=self.get_session_id(length=8),
++                        timestamp=clock.guess(),
+                     )
+                     next_msg = SessionSetupReqV20(
+                         header=header,
+diff --git a/iso15118/shared/comm_session.py b/iso15118/shared/comm_session.py
+index d69bb1f..64c1be0 100644
+--- a/iso15118/shared/comm_session.py
++++ b/iso15118/shared/comm_session.py
+@@ -140,6 +140,13 @@ class SessionStateMachine(ABC):
+             return Namespace.DIN_MSG_DEF
+         elif self.comm_session.protocol.ns.startswith(Namespace.ISO_V20_BASE):
+             if isinstance(payload_type, ISOV20PayloadTypes):
++                # Harness: the side stream of schedule renegotiation (0x8101)
++                # carries messages of the AC (or DC) and the common schema;
++                # the state waiting for the answer knows which one it is
++                if payload_type == ISOV20PayloadTypes.SCHEDULE_RENEGOTIATION:
++                    return getattr(
++                        self.current_state, "reneg_rx_ns", Namespace.ISO_V20_COMMON_MSG
++                    )
+                 return self.v20_payload_type_to_namespace.get(
+                     payload_type, Namespace.ISO_V20_COMMON_MSG
+                 )
+diff --git a/iso15118/shared/security.py b/iso15118/shared/security.py
+index 7e87a20..3361732 100644
+--- a/iso15118/shared/security.py
++++ b/iso15118/shared/security.py
+@@ -225,8 +225,16 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
+                 logger.exception(exc)
+                 return None
+ 
+-    # The OpenSSL name for ECDH curve secp256r1 is prime256v1
+-    ssl_context.set_ecdh_curve("prime256v1")
++    if shared_settings[SettingKey.ENABLE_TLS_1_3]:
++        # Harness: ISO 15118-20 allows only secp521r1 and x448 for the key
++        # exchange (V2G20-2319, -2674); upstream pinned prime256v1. EV_TLS_GROUP
++        # picks one; unset, OpenSSL's default list (both are in it) stays.
++        group = os.environ.get("EV_TLS_GROUP", "").strip()
++        if group:
++            ssl_context.set_ecdh_curve(group)
++    else:
++        # The OpenSSL name for ECDH curve secp256r1 is prime256v1
++        ssl_context.set_ecdh_curve("prime256v1")
+ 
+     return ssl_context
+ 

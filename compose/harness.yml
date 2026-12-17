@@ -62,6 +62,13 @@ services:
       EV_TLS: ${EV_TLS:-1}
       EV_PROTO: ${EV_PROTO:-iso2}
       EV_CONTROL_MODE: ${EV_CONTROL_MODE:-dynamic}
+      # ISO 15118-20 settings of the patched Josev (ev/patches/README.md)
+      EV_TLS_GROUP: ${EV_TLS_GROUP:-}
+      EV_METER_INFO: ${EV_METER_INFO:-0}
+      EV_RENEG_AFTER_LOOPS: ${EV_RENEG_AFTER_LOOPS:-0}
+      EV_STANDBY_AFTER_LOOPS: ${EV_STANDBY_AFTER_LOOPS:-0}
+      EV_STANDBY_LOOPS: ${EV_STANDBY_LOOPS:-3}
+      EV_ON_PAUSE: ${EV_ON_PAUSE:-pause}
     volumes: [layer-data:/layer-data:ro]
     networks:
       v2g: { ipv6_address: "fd15:118::20" }
