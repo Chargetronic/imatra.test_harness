@@ -65,7 +65,7 @@ index bfbd0b9..b13c1c8 100644
                      logger.warning(
                          "Communication session handler received "
 diff --git a/iso15118/evcc/controller/simulator.py b/iso15118/evcc/controller/simulator.py
-index ef05336..f0a6fff 100644
+index ef05336..793b848 100644
 --- a/iso15118/evcc/controller/simulator.py
 +++ b/iso15118/evcc/controller/simulator.py
 @@ -8,6 +8,7 @@ import logging
@@ -103,6 +103,15 @@ index ef05336..f0a6fff 100644
          )
          return selected_service
  
+@@ -397,7 +413,7 @@ class SimEVController(EVControllerInterface):
+         ev_power_schedule_entries: List[EVPowerScheduleEntry] = []
+         for entry in charging_schedule_entries:
+             ev_power_schedule_entry = EVPowerScheduleEntry(
+-                duration=entry.duration, power=entry.power
++                duration=entry.duration, power=harness_ext.scaled(entry.power)
+             )
+             ev_power_schedule_entries.append(ev_power_schedule_entry)
+ 
 @@ -410,8 +426,9 @@ class SimEVController(EVControllerInterface):
              power_tolerance_acceptance=PowerToleranceAcceptance.CONFIRMED,
          )
@@ -127,10 +136,10 @@ index ef05336..f0a6fff 100644
          )
 diff --git a/iso15118/evcc/harness_ext.py b/iso15118/evcc/harness_ext.py
 new file mode 100644
-index 0000000..f07c9ba
+index 0000000..f2d413a
 --- /dev/null
 +++ b/iso15118/evcc/harness_ext.py
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,97 @@
 +"""Chargetronic test-harness extensions to Josev 0.31.2 (the ISO 15118-20 AC EV).
 +
 +Everything an EV does differently in the harness is set here from the
@@ -153,6 +162,9 @@ index 0000000..f07c9ba
 +                          with PowerDelivery Start (V2G20-1393)
 +  EV_ON_PAUSE             pause (default) | standby: the answer to the SECC's
 +                          EVSENotification Pause (V2G20-1850)
++  EV_PROFILE_SCALE        N > 1: the Scheduled power profile asks N times the
++                          offered power (a faulty EV: the SECC must answer
++                          FAILED_EVPowerProfileInvalid, V2G20-478)
 +"""
 +
 +import logging
@@ -177,6 +189,17 @@ index 0000000..f07c9ba
 +STANDBY_AFTER_LOOPS = _int("EV_STANDBY_AFTER_LOOPS")
 +STANDBY_LOOPS = max(1, _int("EV_STANDBY_LOOPS", 3))
 +ON_PAUSE = os.environ.get("EV_ON_PAUSE", "pause").strip().lower()
++PROFILE_SCALE = max(1, _int("EV_PROFILE_SCALE", 1))
++
++
++def scaled(power):
++    """A RationalNumber times PROFILE_SCALE, kept within int16."""
++    if PROFILE_SCALE == 1:
++        return power
++    value, exponent = power.value * PROFILE_SCALE, power.exponent
++    while abs(value) > 32767:
++        value, exponent = value // 10, exponent + 1
++    return power.__class__(value=value, exponent=exponent)
 +
 +
 +class SeccClock:

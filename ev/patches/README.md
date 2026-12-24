@@ -20,6 +20,7 @@ apart from the fixes in the first three rows.
 | MeterInfoRequested | always false | `EV_METER_INFO=1`: true in every AC_ChargeLoopReq; the MeterInfo received is logged | V2G20-1082 |
 | EV-initiated renegotiation | none | `EV_RENEG_AFTER_LOOPS=N`: once, after N loops | V2G20-1046, -1846 |
 | EV-initiated standby | none | `EV_STANDBY_AFTER_LOOPS=N`: PowerDelivery Standby (profile at 0 W) after N loops, PowerDelivery Start after `EV_STANDBY_LOOPS` (3) loops in standby | V2G20-2193, -2116, -2113, -1393 |
+| Faulty power profile (test only) | none | `EV_PROFILE_SCALE=N`: the Scheduled EVPowerProfile asks N times the offered power | V2G20-478 |
 | PowerDelivery after a pause asked by the SECC | — | SessionStopReq with ChargingSession Pause | V2G20-1540 |
 
 This EV sends one request at a time: during a renegotiation the main loop

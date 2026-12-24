@@ -6,7 +6,7 @@
 #                    test vehicle certificate); default iso2
 #   EV_CONTROL_MODE=scheduled   ISO 15118-20: the Scheduled control mode
 #   EV_TLS_GROUP, EV_METER_INFO, EV_RENEG_AFTER_LOOPS, EV_STANDBY_AFTER_LOOPS,
-#   EV_STANDBY_LOOPS, EV_ON_PAUSE, EV_RETRY_DELAY_S: see patches/README.md
+#   EV_STANDBY_LOOPS, EV_ON_PAUSE, EV_PROFILE_SCALE, EV_RETRY_DELAY_S: see patches/README.md
 set -e
 ROOT=${V2G_ROOT:-/layer-data/pki/v2g-root.crt}
 ROOT20=${V2G20_ROOT:-/layer-data/pki/v2g20-root.crt}

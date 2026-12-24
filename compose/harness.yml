@@ -69,6 +69,7 @@ services:
       EV_STANDBY_AFTER_LOOPS: ${EV_STANDBY_AFTER_LOOPS:-0}
       EV_STANDBY_LOOPS: ${EV_STANDBY_LOOPS:-3}
       EV_ON_PAUSE: ${EV_ON_PAUSE:-pause}
+      EV_PROFILE_SCALE: ${EV_PROFILE_SCALE:-1}
     volumes: [layer-data:/layer-data:ro]
     networks:
       v2g: { ipv6_address: "fd15:118::20" }
