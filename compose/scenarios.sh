@@ -354,8 +354,9 @@ t6() {
 # with ISO20_ENABLED=true (compose/up.sh sets it).
 ev_log_has() { $H logs --since "$1" ev 2>/dev/null | grep -c -- "$2" >/dev/null; }
 
-# T8 needs the patched Josev (ev/patches): the renegotiation, MeterInfo and
-# the key exchange groups below are not in upstream 0.31.2.
+# T8 needs the patched Josev (ev/patches): the renegotiation, MeterInfo,
+# standby, the faulty power profile and the key exchange groups below are not
+# in upstream 0.31.2.
 t8() {
   log "T8: ISO 15118-20 AC ($DEV)"
   start_watch
@@ -402,6 +403,29 @@ t8() {
   api -X DELETE "$API/devices/$DEV/limit" >/dev/null || true
   wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
     "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
+  # Scheduled: a standby period (PowerDelivery Standby after 2 loops, Start
+  # after 3 loops in standby, V2G20-2193, -1393); the Start's power profile
+  # is checked against the schedule
+  local cur; cur=$(api "$API/events?cursor=0&limit=1000" | jq -r '.next_cursor')
+  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled EV_STANDBY_AFTER_LOOPS=2 EV_STANDBY_LOOPS=3 \
+    $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, scheduled; a standby period"
+  wait_for "Standby in the feed (charging.stopped standby)" "$API/events?cursor=$cur&types=charging.stopped&device=$DEV" \
+    '[.events[] | select(.data.standby == true)] | length > 0'
+  wait_for "Standby left with PowerDelivery(Start) (charging.started standby_exit)" \
+    "$API/events?cursor=$cur&types=charging.started&device=$DEV" '[.events[] | select(.data.standby_exit == true)] | length > 0'
+  ev_log_has "$since" "Leaving the standby period" || fail "the EV did not leave standby"
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
+  # Scheduled: a faulty EV asks three times the offered power in its profile;
+  # Imatra answers FAILED_EVPowerProfileInvalid (V2G20-478)
+  cur=$(api "$API/events?cursor=0&limit=1000" | jq -r '.next_cursor')
+  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled EV_PROFILE_SCALE=3 $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1
+  log "EV restarted with ISO 15118-20, scheduled; a power profile above the schedule"
+  wait_for "power profile above the schedule refused (v2g.ended failed)" "$API/events?cursor=$cur&types=v2g.ended&device=$DEV" \
+    '[.events[] | select(.data.failed == true and (.data.reason | test("power profile")))] | length > 0'
   EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
   local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-2"
