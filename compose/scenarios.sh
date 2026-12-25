@@ -426,6 +426,22 @@ t8() {
   log "EV restarted with ISO 15118-20, scheduled; a power profile above the schedule"
   wait_for "power profile above the schedule refused (v2g.ended failed)" "$API/events?cursor=$cur&types=v2g.ended&device=$DEV" \
     '[.events[] | select(.data.failed == true and (.data.reason | test("power profile")))] | length > 0'
+  # One phase from a TxDefaultProfile (number_phases 1) on the three-phase
+  # station: the next -20 session is offered single-phase parameter sets at
+  # ServiceDetail (ADR-006; Imatra d6833f8 or later)
+  local start; start=$(date -u -d '-1 min' +%Y-%m-%dT%H:%M:%SZ)
+  r=$(api -X PUT "$API/devices/$DEV/charging-profiles" -d '{"id": 801, "stack_level": 1,
+    "charging_profile_purpose": "TxDefaultProfile", "charging_profile_kind": "Absolute",
+    "charging_schedule": {"start_schedule": "'"$start"'", "charging_rate_unit": "A",
+      "charging_schedule_period": [{"start_period": 0, "limit": 16, "number_phases": 1}]}}') || fail "PUT profile: $r"
+  EV_PROTO=iso20 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, dynamic; a profile asks for one phase"
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
+  ev_log_has "$since" "connector single-phase" || fail "the -20 session was not offered one phase"
+  log "ok: number_phases 1 -> single-phase parameter sets in ISO 15118-20"
+  api -X DELETE "$API/devices/$DEV/charging-profiles?id=801" >/dev/null || fail "DELETE profile"
   EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
   local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-2"

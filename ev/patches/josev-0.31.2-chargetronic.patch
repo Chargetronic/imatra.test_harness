@@ -65,7 +65,7 @@ index bfbd0b9..b13c1c8 100644
                      logger.warning(
                          "Communication session handler received "
 diff --git a/iso15118/evcc/controller/simulator.py b/iso15118/evcc/controller/simulator.py
-index ef05336..793b848 100644
+index ef05336..f6cbf5d 100644
 --- a/iso15118/evcc/controller/simulator.py
 +++ b/iso15118/evcc/controller/simulator.py
 @@ -8,6 +8,7 @@ import logging
@@ -76,7 +76,7 @@ index ef05336..793b848 100644
  from iso15118.evcc import EVCCConfig
  from iso15118.evcc.controller.interface import ChargeParamsV2, EVControllerInterface
  from iso15118.shared.exceptions import InvalidProtocolError, MACAddressNotFound
-@@ -188,10 +189,25 @@ class SimEVController(EVControllerInterface):
+@@ -188,10 +189,39 @@ class SimEVController(EVControllerInterface):
      ) -> SelectedEnergyService:
          """Overrides EVControllerInterface.select_energy_service_v20()."""
          top_of_list: MatchedService = services[0]
@@ -95,6 +95,20 @@ index ef05336..793b848 100644
 +            ),
 +            top_of_list.parameter_sets[0],
 +        )
++        # Harness: the connector of the set (1 single-phase, 2 three-phase)
++        # shows the phases the station offered (number_phases, phases_auto)
++        connector = next(
++            (
++                p.int_value
++                for p in parameter_set.parameters
++                if getattr(p.name, "value", p.name) == "Connector"
++            ),
++            None,
++        )
++        logger.info(
++            f"Parameter set {parameter_set.id}: connector "
++            f"{ {1: 'single-phase', 2: 'three-phase'}.get(connector, connector) }"
++        )
          selected_service = SelectedEnergyService(
              service=top_of_list.service,
              is_free=top_of_list.is_free,
@@ -103,7 +117,7 @@ index ef05336..793b848 100644
          )
          return selected_service
  
-@@ -397,7 +413,7 @@ class SimEVController(EVControllerInterface):
+@@ -397,7 +427,7 @@ class SimEVController(EVControllerInterface):
          ev_power_schedule_entries: List[EVPowerScheduleEntry] = []
          for entry in charging_schedule_entries:
              ev_power_schedule_entry = EVPowerScheduleEntry(
@@ -112,7 +126,7 @@ index ef05336..793b848 100644
              )
              ev_power_schedule_entries.append(ev_power_schedule_entry)
  
-@@ -410,8 +426,9 @@ class SimEVController(EVControllerInterface):
+@@ -410,8 +440,9 @@ class SimEVController(EVControllerInterface):
              power_tolerance_acceptance=PowerToleranceAcceptance.CONFIRMED,
          )
  
@@ -123,7 +137,7 @@ index ef05336..793b848 100644
              entry_list=ev_power_profile_entry_list,
              scheduled_profile=scheduled_profile,
          )
-@@ -443,8 +460,9 @@ class SimEVController(EVControllerInterface):
+@@ -443,8 +474,9 @@ class SimEVController(EVControllerInterface):
              entries=[ev_power_schedule_entry]
          )
  

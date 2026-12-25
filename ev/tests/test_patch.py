@@ -188,6 +188,20 @@ async def main():
         check(b[0] is S.ACChargeLoop and c[0] is S.PowerDelivery and c[2].charge_progress == cm.ChargeProgress.START,
               f"{m}: EV_STANDBY_LOOPS=2 -> PowerDelivery Start after 2 loops in standby")
         harness_ext.STANDBY_AFTER_LOOPS = 0
+    # the parameter set picked and its connector (one phase offered: single-phase sets only)
+    import logging
+    seen = []
+    class H(logging.Handler):
+        def emit(self, rec): seen.append(rec.getMessage())
+    lg = logging.getLogger("iso15118.evcc.controller.simulator"); lg.addHandler(H()); lg.setLevel(logging.INFO)
+    P = cm.Parameter
+    sets = [cm.ParameterSet(ParameterSetID=i, Parameter=[P(Name="Connector", intValue=1), P(Name="ControlMode", intValue=mode)])
+            for i, mode in ((1, 1), (2, 2))]
+    ms = cm.MatchedService(service=ServiceV20.AC, is_energy_service=True, is_free=True, parameter_sets=sets)
+    harness_ext.CONTROL_MODE = "dynamic"
+    sel = await SimEVController(cfg).select_energy_service_v20([ms])
+    check(sel.parameter_set.id == 2 and any("Parameter set 2: connector single-phase" in m for m in seen),
+          "single-phase parameter sets: the Dynamic one picked, its connector logged")
     print(f"{fails} failed")
     sys.exit(1 if fails else 0)
 
