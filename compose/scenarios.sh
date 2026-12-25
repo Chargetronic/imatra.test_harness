@@ -386,8 +386,9 @@ t8() {
     log "ok: TLS 1.3, loop answers from the cache ($mode)"
   done
   # Scheduled: the operator's limit changes during the session; Imatra asks
-  # the EV to renegotiate (EVSENotification ScheduleRenegotiation)
-  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled $H up -d --no-deps ev >/dev/null 2>&1
+  # the EV to renegotiate (EVSENotification ScheduleRenegotiation); a loop
+  # a second, so that the session still runs when the limit arrives
+  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled EV_LOOP_DELAY_S=1 $H up -d --no-deps ev >/dev/null 2>&1
   sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-20, scheduled; a limit during the session"
   wait_for "a digital session charging" "$API/devices/$DEV" \
