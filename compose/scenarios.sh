@@ -460,8 +460,11 @@ t8() {
   wait_for "three phases after a service renegotiation (charging.started service_renegotiation)" \
     "$API/events?cursor=$cur&types=charging.started&device=$DEV" \
     '[.events[] | select(.data.service_renegotiation == true and .data.phases == 3)] | length > 0'
-  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
-    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
+  # the plug-in may have started before this EV did; a later loop may fall
+  # back to PWM (mode "iso15118-20 -> pwm")
+  local back; back=$(date -u -d "$since -5 min" +%Y-%m-%dT%H:%M:%SZ)
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$back&open=false" \
+    "[.sessions[] | select((.mode | startswith(\"iso15118-20\")) and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .ended_at > \"${since%Z}\")] | length > 0"
   ev_log_has "$since" "Service renegotiation: back to ServiceDiscovery" || fail "the EV did not renegotiate the service"
   ev_log_has "$since" "connector three-phase" || fail "the renegotiated session was not offered three phases"
   log "ok: phases switched during an ISO 15118-20 session (service renegotiation)"
