@@ -448,7 +448,14 @@ t8() {
   EV_PROTO=iso20 EV_CONTROL_MODE=dynamic EV_LOOP_DELAY_S=1 $H up -d --no-deps ev >/dev/null 2>&1
   sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-20, dynamic, a loop a second; one phase until the profile goes"
-  wait_for "charging on one phase" "$API/events?cursor=$cur&types=charging.started&device=$DEV" '.events | length > 0'
+  # the EV's own log, not the feed: the profile must go while this EV charges
+  # on one phase (a few loops after the single-phase set was picked)
+  local end=$(( $(date +%s) + T_WAIT ))
+  until $H logs --since "$since" ev 2>/dev/null | awk '/connector single-phase/ {p=1; n=0} p && /Next ChargeLoop Req/ {n++} END {exit !(n >= 3)}'; do
+    [ "$(date +%s)" -lt "$end" ] || fail "the EV did not charge on one phase (no result in ${T_WAIT}s)"
+    sleep 1
+  done
+  log "ok: charging on one phase"
   api -X DELETE "$API/devices/$DEV/charging-profiles?id=801" >/dev/null || fail "DELETE profile"
   wait_for "three phases after a service renegotiation (charging.started service_renegotiation)" \
     "$API/events?cursor=$cur&types=charging.started&device=$DEV" \
