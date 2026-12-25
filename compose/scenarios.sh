@@ -386,8 +386,9 @@ t8() {
     log "ok: TLS 1.3, loop answers from the cache ($mode)"
   done
   # Scheduled: the operator's limit changes during the session; Imatra asks
-  # the EV to renegotiate (EVSENotification ScheduleRenegotiation)
-  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled $H up -d --no-deps ev >/dev/null 2>&1
+  # the EV to renegotiate (EVSENotification ScheduleRenegotiation); a loop
+  # a second, so that the session still runs when the limit arrives
+  EV_PROTO=iso20 EV_CONTROL_MODE=scheduled EV_LOOP_DELAY_S=1 $H up -d --no-deps ev >/dev/null 2>&1
   sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-20, scheduled; a limit during the session"
   wait_for "a digital session charging" "$API/devices/$DEV" \
@@ -402,7 +403,7 @@ t8() {
   log "ok: limit -> ScheduleRenegotiation -> renegotiation on the side stream"
   api -X DELETE "$API/devices/$DEV/limit" >/dev/null || true
   wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
-    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
+    "[.sessions[] | select((.mode | startswith(\"iso15118-20\")) and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
   # Scheduled: a standby period (PowerDelivery Standby after 2 loops, Start
   # after 3 loops in standby, V2G20-2193, -1393); the Start's power profile
   # is checked against the schedule
@@ -426,6 +427,48 @@ t8() {
   log "EV restarted with ISO 15118-20, scheduled; a power profile above the schedule"
   wait_for "power profile above the schedule refused (v2g.ended failed)" "$API/events?cursor=$cur&types=v2g.ended&device=$DEV" \
     '[.events[] | select(.data.failed == true and (.data.reason | test("power profile")))] | length > 0'
+  # One phase from a TxDefaultProfile (number_phases 1) on the three-phase
+  # station: the next -20 session is offered single-phase parameter sets at
+  # ServiceDetail (ADR-006; Imatra d6833f8 or later)
+  local start; start=$(date -u -d '-1 min' +%Y-%m-%dT%H:%M:%SZ)
+  r=$(api -X PUT "$API/devices/$DEV/charging-profiles" -d '{"id": 801, "stack_level": 1,
+    "charging_profile_purpose": "TxDefaultProfile", "charging_profile_kind": "Absolute",
+    "charging_schedule": {"start_schedule": "'"$start"'", "charging_rate_unit": "A",
+      "charging_schedule_period": [{"start_period": 0, "limit": 16, "number_phases": 1}]}}') || fail "PUT profile: $r"
+  EV_PROTO=iso20 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, dynamic; a profile asks for one phase"
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
+  ev_log_has "$since" "connector single-phase" || fail "the -20 session was not offered one phase"
+  log "ok: number_phases 1 -> single-phase parameter sets in ISO 15118-20"
+  # The profile goes while the EV charges on one phase: the loop answer asks
+  # for a service renegotiation, the EV goes back to ServiceDiscovery in the
+  # same session and charges on three phases (Imatra 673b439 or later)
+  cur=$(api "$API/events?cursor=0&limit=1000" | jq -r '.next_cursor')
+  EV_PROTO=iso20 EV_CONTROL_MODE=dynamic EV_LOOP_DELAY_S=1 $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, dynamic, a loop a second; one phase until the profile goes"
+  # the EV's own log, not the feed: the profile must go while this EV charges
+  # on one phase (a few loops after the single-phase set was picked)
+  local end=$(( $(date +%s) + T_WAIT ))
+  until $H logs --since "$since" ev 2>/dev/null | awk '/connector single-phase/ {p=1; n=0} p && /Next ChargeLoop Req/ {n++} END {exit !(n >= 3)}'; do
+    [ "$(date +%s)" -lt "$end" ] || fail "the EV did not charge on one phase (no result in ${T_WAIT}s)"
+    sleep 1
+  done
+  log "ok: charging on one phase"
+  api -X DELETE "$API/devices/$DEV/charging-profiles?id=801" >/dev/null || fail "DELETE profile"
+  wait_for "three phases after a service renegotiation (charging.started service_renegotiation)" \
+    "$API/events?cursor=$cur&types=charging.started&device=$DEV" \
+    '[.events[] | select(.data.service_renegotiation == true and .data.phases == 3)] | length > 0'
+  # the plug-in may have started before this EV did; a later loop may fall
+  # back to PWM (mode "iso15118-20 -> pwm")
+  local back; back=$(date -u -d "$since -5 min" +%Y-%m-%dT%H:%M:%SZ)
+  wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$back&open=false" \
+    "[.sessions[] | select((.mode | startswith(\"iso15118-20\")) and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .ended_at > \"${since%Z}\")] | length > 0"
+  ev_log_has "$since" "Service renegotiation: back to ServiceDiscovery" || fail "the EV did not renegotiate the service"
+  ev_log_has "$since" "connector three-phase" || fail "the renegotiated session was not offered three phases"
+  log "ok: phases switched during an ISO 15118-20 session (service renegotiation)"
   EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
   local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-2"
