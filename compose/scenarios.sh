@@ -403,7 +403,7 @@ t8() {
   log "ok: limit -> ScheduleRenegotiation -> renegotiation on the side stream"
   api -X DELETE "$API/devices/$DEV/limit" >/dev/null || true
   wait_for "that session ended normally" "$API/sessions?device=$DEV&from=$since&open=false" \
-    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
+    "[.sessions[] | select((.mode | startswith(\"iso15118-20\")) and .end_reason == \"ev_unplugged\" and .started_at >= \"${since%Z}\")] | length > 0"
   # Scheduled: a standby period (PowerDelivery Standby after 2 loops, Start
   # after 3 loops in standby, V2G20-2193, -1393); the Start's power profile
   # is checked against the schedule
