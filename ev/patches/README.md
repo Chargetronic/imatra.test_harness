@@ -21,6 +21,8 @@ apart from the fixes in the first three rows.
 | EV-initiated renegotiation | none | `EV_RENEG_AFTER_LOOPS=N`: once, after N loops | V2G20-1046, -1846 |
 | EV-initiated standby | none | `EV_STANDBY_AFTER_LOOPS=N`: PowerDelivery Standby (profile at 0 W) after N loops, PowerDelivery Start after `EV_STANDBY_LOOPS` (3) loops in standby | V2G20-2193, -2116, -2113, -1393 |
 | Faulty power profile (test only) | none | `EV_PROFILE_SCALE=N`: the Scheduled EVPowerProfile asks N times the offered power | V2G20-478 |
+| Service renegotiation (ServiceRenegotiation in the loop answer) | PowerDelivery Stop and SessionStop ServiceRenegotiation, then nothing sent (the EV waits) and a stop reason that ends the session | after SessionStopRes: ServiceDiscoveryReq in the same session, the services and parameter sets negotiated afresh | — |
+| Loop pace (test only) | `chargeLoopDelay` of the config | `EV_LOOP_DELAY_S=N`: N s between charge loops, so the station can change something while the EV charges | — |
 | PowerDelivery after a pause asked by the SECC | — | SessionStopReq with ChargingSession Pause | V2G20-1540 |
 
 This EV sends one request at a time: during a renegotiation the main loop

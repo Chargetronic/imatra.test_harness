@@ -151,6 +151,18 @@ async def main():
         cs3 = session(mode); cs3.schedule_exchange_res = sched_res(mode)
         ns_, pt, req = await step(S.ACChargeLoop, cs3, loop_res(mode, ct.EVSENotification.TERMINATE), Namespace.ISO_V20_AC)
         check(ns_ is S.PowerDelivery and req.charge_progress == cm.ChargeProgress.STOP and cs3.charging_session_stop_v20 == cm.ChargingSession.TERMINATE, f"{m}: Terminate -> Stop, then SessionStop Terminate")
+        # ServiceRenegotiation (the station's phases changed): Stop, SessionStop
+        # ServiceRenegotiation, then ServiceDiscoveryReq in the same session
+        csr = session(mode); csr.schedule_exchange_res = sched_res(mode)
+        csr.service_renegotiation_supported, csr.matched_services_v20, csr.service_details_to_request = True, ["old"], []
+        ns_, pt, req = await step(S.ACChargeLoop, csr, loop_res(mode, ct.EVSENotification.SERVICE_RENEGOTIATION), Namespace.ISO_V20_AC)
+        check(ns_ is S.PowerDelivery and req.charge_progress == cm.ChargeProgress.STOP, f"{m}: ServiceRenegotiation -> PowerDelivery Stop")
+        ns_, pt, req = await step(S.PowerDelivery, csr, pd_res(), Namespace.ISO_V20_COMMON_MSG)
+        check(ns_ is S.SessionStop and req.charging_session == cm.ChargingSession.SERVICE_RENEGOTIATION, f"{m}: SessionStopReq(ServiceRenegotiation)")
+        ns_, pt, req = await step(S.SessionStop, csr, cm.SessionStopRes(header=hdr(), response_code=ct.ResponseCode.OK), Namespace.ISO_V20_COMMON_MSG)
+        check(ns_ is S.ServiceDiscovery and name(req) == "ServiceDiscoveryReq" and csr.stop_reason is None
+              and csr.matched_services_v20 == [] and csr.charging_session_stop_v20 is None,
+              f"{m}: SessionStopRes -> ServiceDiscoveryReq, session kept, services negotiated afresh")
         # ExitStandby outside standby: ignored
         cs4 = session(mode); cs4.schedule_exchange_res = sched_res(mode)
         ns_, pt, req = await step(S.ACChargeLoop, cs4, loop_res(mode, ct.EVSENotification.EXIT_STANDBY), Namespace.ISO_V20_AC)

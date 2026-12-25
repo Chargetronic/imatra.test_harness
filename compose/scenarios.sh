@@ -441,7 +441,23 @@ t8() {
     "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions > 0 and .started_at >= \"${since%Z}\")] | length > 0"
   ev_log_has "$since" "connector single-phase" || fail "the -20 session was not offered one phase"
   log "ok: number_phases 1 -> single-phase parameter sets in ISO 15118-20"
+  # The profile goes while the EV charges on one phase: the loop answer asks
+  # for a service renegotiation, the EV goes back to ServiceDiscovery in the
+  # same session and charges on three phases (Imatra 673b439 or later)
+  cur=$(api "$API/events?cursor=0&limit=1000" | jq -r '.next_cursor')
+  EV_PROTO=iso20 EV_CONTROL_MODE=dynamic EV_LOOP_DELAY_S=1 $H up -d --no-deps ev >/dev/null 2>&1
+  sleep 1; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  log "EV restarted with ISO 15118-20, dynamic, a loop a second; one phase until the profile goes"
+  wait_for "charging on one phase" "$API/events?cursor=$cur&types=charging.started&device=$DEV" '.events | length > 0'
   api -X DELETE "$API/devices/$DEV/charging-profiles?id=801" >/dev/null || fail "DELETE profile"
+  wait_for "three phases after a service renegotiation (charging.started service_renegotiation)" \
+    "$API/events?cursor=$cur&types=charging.started&device=$DEV" \
+    '[.events[] | select(.data.service_renegotiation == true and .data.phases == 3)] | length > 0'
+  wait_for "that session ended normally, one digital session" "$API/sessions?device=$DEV&from=$since&open=false" \
+    "[.sessions[] | select(.mode == \"iso15118-20\" and .end_reason == \"ev_unplugged\" and .v2g_sessions == 1 and .started_at >= \"${since%Z}\")] | length > 0"
+  ev_log_has "$since" "Service renegotiation: back to ServiceDiscovery" || fail "the EV did not renegotiate the service"
+  ev_log_has "$since" "connector three-phase" || fail "the renegotiated session was not offered three phases"
+  log "ok: phases switched during an ISO 15118-20 session (service renegotiation)"
   EV_PROTO=iso2 EV_CONTROL_MODE=dynamic $H up -d --no-deps ev >/dev/null 2>&1
   local up; sleep 1; up=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   log "EV restarted with ISO 15118-2"
